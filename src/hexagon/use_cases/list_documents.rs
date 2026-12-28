@@ -16,6 +16,6 @@ impl<'a> ListDocuments<'a> {
 
 impl ListDocumentsPort for ListDocuments<'_> {
     fn list(&self) -> Result<Vec<DocumentSummary>> {
-        super::list(self.store)
+        self.store.catalog()
     }
 }

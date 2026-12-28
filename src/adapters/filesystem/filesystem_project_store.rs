@@ -696,18 +696,54 @@ mod tests {
     use crate::{
         adapters::embedded,
         hexagon::{
-            ports::driver::change_document_status::ChangeDocumentStatusPort,
-            use_cases::{self, change_document_status::ChangeDocumentStatus},
+            domain::document::{Document, DocumentSummary, Kind, Status},
+            error::Result,
+            ports::driver::{
+                change_document_status::ChangeDocumentStatusPort,
+                check_documents::CheckDocumentsPort, create_document::CreateDocumentPort,
+                initialize::InitializePort, list_documents::ListDocumentsPort,
+            },
+            use_cases::{
+                change_document_status::ChangeDocumentStatus, check_documents::CheckDocuments,
+                create_document::CreateDocument, initialize::Initialize,
+                list_documents::ListDocuments,
+            },
         },
     };
 
     const DECISION_BODY: &str = "## Context\n\nA focused decision is needed.\n\n## Decision\n\nUse the proposed approach.\n\n## Consequences\n\nThe choice is documented.";
     const SPECIFICATION_BODY: &str = "## Context\n\nBrowse local records.\n\n## Requirements and constraints\n\n### Requirements\n\n| ID | Priority | Requirement |\n| --- | --- | --- |\n| FR-001 | MUST | Browse record titles. |\n\n## Options\n\n| Criterion ID | List view | Card view |\n| --- | --- | --- |\n| FR-001 | | |";
 
+    fn initialize(
+        store: &FilesystemProjectStoreAdapter,
+        date: &str,
+        skill_files: &[(&str, &str)],
+    ) -> Result<()> {
+        Initialize::new(store).initialize(date, skill_files)
+    }
+
+    fn create(
+        store: &FilesystemProjectStoreAdapter,
+        kind: Kind,
+        title: String,
+        body: String,
+        date: &str,
+    ) -> Result<Document> {
+        CreateDocument::new(store).create(kind, title, body, date)
+    }
+
+    fn list(store: &FilesystemProjectStoreAdapter) -> Result<Vec<DocumentSummary>> {
+        ListDocuments::new(store).list()
+    }
+
+    fn check(store: &FilesystemProjectStoreAdapter) -> Result<Vec<String>> {
+        CheckDocuments::new(store).check()
+    }
+
     fn initialized_store() -> (tempfile::TempDir, FilesystemProjectStoreAdapter) {
         let directory = tempfile::tempdir().unwrap();
         let store = FilesystemProjectStoreAdapter::new(directory.path()).unwrap();
-        use_cases::initialize(&store, "2026-11-09", embedded::makespec_files::SKILL_FILES).unwrap();
+        initialize(&store, "2026-11-09", embedded::makespec_files::SKILL_FILES).unwrap();
 
         (directory, store)
     }
@@ -729,10 +765,10 @@ mod tests {
                 .is_empty()
         );
 
-        use_cases::initialize(&store, "2026-11-09", embedded::makespec_files::SKILL_FILES).unwrap();
+        initialize(&store, "2026-11-09", embedded::makespec_files::SKILL_FILES).unwrap();
 
-        assert!(use_cases::check(&store).unwrap().is_empty());
-        assert_eq!(use_cases::list(&store).unwrap().len(), 1);
+        assert!(check(&store).unwrap().is_empty());
+        assert_eq!(list(&store).unwrap().len(), 1);
         assert_eq!(store.document("ADR-0001").unwrap().raw, original);
     }
 
@@ -740,7 +776,7 @@ mod tests {
     fn initialization_preserves_existing_specifications_and_their_sequence() {
         let (directory, store) = initialized_store();
         let body = SPECIFICATION_BODY;
-        let specification = use_cases::create(
+        let specification = create(
             &store,
             Kind::Specification,
             "Project functionality".into(),
@@ -754,12 +790,12 @@ mod tests {
         let placeholder = directory.path().join("docs/specifications/.gitkeep");
 
         fs::remove_file(&placeholder).unwrap();
-        use_cases::initialize(&store, "2026-11-09", embedded::makespec_files::SKILL_FILES).unwrap();
+        initialize(&store, "2026-11-09", embedded::makespec_files::SKILL_FILES).unwrap();
 
         assert!(!placeholder.exists());
         assert_eq!(store.document("RFC-0001").unwrap().raw, specification.raw);
 
-        let next = use_cases::create(
+        let next = create(
             &store,
             Kind::Specification,
             "More functionality".into(),
@@ -789,7 +825,7 @@ mod tests {
                     let store = Arc::clone(&store);
 
                     std::thread::spawn(move || {
-                        use_cases::create(
+                        create(
                             store.as_ref(),
                             kind,
                             format!("Concurrent {kind} {index}"),
@@ -818,7 +854,7 @@ mod tests {
         let (_directory, store) = initialized_store();
         let body = SPECIFICATION_BODY;
 
-        use_cases::create(
+        create(
             &store,
             Kind::Specification,
             "Existing functionality".into(),
@@ -835,7 +871,7 @@ mod tests {
             (Kind::Decision, DECISION_BODY, "ADR-0010"),
             (Kind::Specification, SPECIFICATION_BODY, "RFC-0013"),
         ] {
-            let created = use_cases::create(
+            let created = create(
                 &store,
                 kind,
                 format!("New {kind}"),
@@ -855,7 +891,7 @@ mod tests {
             (Kind::Decision, DECISION_BODY, "ADR-0001"),
         ] {
             let (directory, store) = initialized_store();
-            use_cases::create(
+            create(
                 &store,
                 kind,
                 "Removed record".into(),
@@ -871,7 +907,7 @@ mod tests {
             }
 
             let reopened = FilesystemProjectStoreAdapter::new(directory.path()).unwrap();
-            let replacement = use_cases::create(
+            let replacement = create(
                 &reopened,
                 kind,
                 "First visible record".into(),
@@ -893,13 +929,13 @@ mod tests {
         fs::write(&destination, &existing).unwrap();
 
         assert!(
-            use_cases::check(&store)
+            check(&store)
                 .unwrap()
                 .iter()
                 .any(|error| error.contains("duplicate"))
         );
         assert!(matches!(
-            use_cases::create(
+            create(
                 &store,
                 Kind::Decision,
                 "Collision".into(),
@@ -916,7 +952,7 @@ mod tests {
 
         fs::remove_file(destination).unwrap();
 
-        let created = use_cases::create(
+        let created = create(
             &store,
             Kind::Decision,
             "After collision".into(),
@@ -931,7 +967,7 @@ mod tests {
     #[test]
     fn superseding_requires_an_accepted_same_kind_replacement() {
         let (_directory, store) = initialized_store();
-        let replacement = use_cases::create(
+        let replacement = create(
             &store,
             Kind::Decision,
             "A replacement decision".into(),
@@ -960,7 +996,7 @@ mod tests {
             superseded.metadata.superseded_by.as_deref(),
             Some(replacement.metadata.id.as_str())
         );
-        assert!(use_cases::check(&store).unwrap().is_empty());
+        assert!(check(&store).unwrap().is_empty());
     }
 
     #[test]
@@ -976,7 +1012,7 @@ mod tests {
 
         fs::write(path, content).unwrap();
 
-        assert_eq!(use_cases::list(&store).unwrap().len(), 2);
+        assert_eq!(list(&store).unwrap().len(), 2);
         assert!(store.document("ADR-0002").is_err());
     }
 
