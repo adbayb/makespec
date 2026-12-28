@@ -8,7 +8,7 @@ use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
-use super::error::{MakespecError, Result};
+use crate::hexagon::domain::error::{MakespecError, Result};
 
 pub(crate) const MAX_DOCUMENT_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -309,7 +309,8 @@ pub fn parse_id(id: &str) -> Result<(&str, u32)> {
 }
 
 pub fn render_document(metadata: &Metadata, body: &str) -> Result<String> {
-    let yaml = serde_yaml_ng::to_string(metadata)?;
+    let yaml = serde_yaml_ng::to_string(metadata)
+        .map_err(|error| MakespecError::Invalid(format!("invalid YAML front matter: {error}")))?;
 
     Ok(format!(
         "---\n{yaml}---\n\n# {}: {}\n\n{}",
@@ -427,7 +428,8 @@ pub fn update_metadata(document: &Document, metadata: Metadata) -> Result<Docume
         ))
     })?;
 
-    let yaml = serde_yaml_ng::to_string(&metadata)?;
+    let yaml = serde_yaml_ng::to_string(&metadata)
+        .map_err(|error| MakespecError::Invalid(format!("invalid YAML front matter: {error}")))?;
     let yaml = if newline == "\r\n" {
         yaml.replace('\n', "\r\n")
     } else {

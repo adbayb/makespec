@@ -8,13 +8,13 @@ use std::{
 use sha2::{Digest, Sha256};
 use tempfile::{Builder, NamedTempFile};
 
-use crate::core::{
-    document::{
+use crate::hexagon::{
+    domain::document::{
         Document, DocumentSummary, Kind, MAX_DOCUMENT_BYTES, NewDocument, Status, parse_document,
         parse_id, parse_metadata_prefix,
     },
-    error::{MakespecError, Result},
-    service::{ProjectFile, ProjectStore},
+    domain::error::{MakespecError, Result},
+    ports::driven::project_store::{ProjectFile, ProjectStorePort},
 };
 
 const MAX_STATE_BYTES: u64 = 1024;
@@ -22,7 +22,7 @@ const MAX_FRONTMATTER_BYTES: u64 = 64 * 1024;
 const STAGING_PREFIX: &str = ".makespec-";
 const STAGING_SUFFIX: &str = ".tmp";
 
-pub(crate) struct FilesystemStore {
+pub(crate) struct FilesystemProjectStoreAdapter {
     root: PathBuf,
 }
 
@@ -32,7 +32,7 @@ struct Counters {
     specification: u32,
 }
 
-impl FilesystemStore {
+impl FilesystemProjectStoreAdapter {
     pub(crate) fn new(path: &Path) -> Result<Self> {
         fs::create_dir_all(path)?;
         let root = fs::canonicalize(path)?;
@@ -72,7 +72,7 @@ impl FilesystemStore {
 
         match (result, unlock_result) {
             (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(MakespecError::Io(error)),
+            (Ok(_), Err(error)) => Err(error.into()),
             (Ok(value), Ok(())) => Ok(value),
         }
     }
@@ -266,13 +266,13 @@ impl FilesystemStore {
     }
 
     fn read_counters(&self, state_path: &Path) -> Result<Counters> {
-        let content = match read_bounded(state_path, MAX_STATE_BYTES) {
-            Ok(content) => content,
-            Err(MakespecError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Counters::default());
-            }
-            Err(error) => return Err(error),
-        };
+        if fs::symlink_metadata(state_path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(Counters::default());
+        }
+
+        let content = read_bounded(state_path, MAX_STATE_BYTES)?;
 
         let mut counters = Counters::default();
         let mut seen = std::collections::BTreeSet::new();
@@ -319,7 +319,7 @@ impl FilesystemStore {
         let temp = stage_file(state_path, &content)?;
 
         temp.persist(state_path)
-            .map_err(|error| MakespecError::Io(error.error))?;
+            .map_err(|error| MakespecError::from(error.error))?;
 
         Ok(())
     }
@@ -342,7 +342,7 @@ impl FilesystemStore {
     }
 }
 
-impl ProjectStore for FilesystemStore {
+impl ProjectStorePort for FilesystemProjectStoreAdapter {
     fn initialize(&self, files: &[ProjectFile]) -> Result<()> {
         self.with_lock(|state_path| {
             let mut seen = std::collections::BTreeSet::new();
@@ -519,7 +519,7 @@ impl ProjectStore for FilesystemStore {
                 if error.error.kind() == std::io::ErrorKind::AlreadyExists {
                     MakespecError::AlreadyExists(destination.clone())
                 } else {
-                    MakespecError::Io(error.error)
+                    error.error.into()
                 }
             })?;
 
@@ -553,7 +553,7 @@ impl ProjectStore for FilesystemStore {
 
             temp.persist(&path)
                 .map(|_| ())
-                .map_err(|error| MakespecError::Io(error.error))
+                .map_err(|error| MakespecError::from(error.error))
         })
     }
 }
@@ -693,15 +693,54 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::{adapters::embedded, core::service};
+    use crate::{
+        adapters::embedded::embedded_skill_files::EmbeddedSkillFilesAdapter,
+        hexagon::{
+            domain::document::{Document, DocumentSummary, Kind, Status},
+            domain::error::Result,
+            ports::driver::{
+                change_document_status::ChangeDocumentStatusPort,
+                check_documents::CheckDocumentsPort, create_document::CreateDocumentPort,
+                initialize::InitializePort, list_documents::ListDocumentsPort,
+            },
+            use_cases::{
+                change_document_status::ChangeDocumentStatus, check_documents::CheckDocuments,
+                create_document::CreateDocument, initialize::Initialize,
+                list_documents::ListDocuments,
+            },
+        },
+    };
 
     const DECISION_BODY: &str = "## Context\n\nA focused decision is needed.\n\n## Decision\n\nUse the proposed approach.\n\n## Consequences\n\nThe choice is documented.";
     const SPECIFICATION_BODY: &str = "## Context\n\nBrowse local records.\n\n## Requirements and constraints\n\n### Requirements\n\n| ID | Priority | Requirement |\n| --- | --- | --- |\n| FR-001 | MUST | Browse record titles. |\n\n## Options\n\n| Criterion ID | List view | Card view |\n| --- | --- | --- |\n| FR-001 | | |";
 
-    fn initialized_store() -> (tempfile::TempDir, FilesystemStore) {
+    fn initialize(store: &FilesystemProjectStoreAdapter, date: &str) -> Result<()> {
+        let skill_files = EmbeddedSkillFilesAdapter::new();
+        Initialize::new(store, &skill_files).initialize(date)
+    }
+
+    fn create(
+        store: &FilesystemProjectStoreAdapter,
+        kind: Kind,
+        title: String,
+        body: String,
+        date: &str,
+    ) -> Result<Document> {
+        CreateDocument::new(store).create(kind, title, body, date)
+    }
+
+    fn list(store: &FilesystemProjectStoreAdapter) -> Result<Vec<DocumentSummary>> {
+        ListDocuments::new(store).list()
+    }
+
+    fn check(store: &FilesystemProjectStoreAdapter) -> Result<Vec<String>> {
+        CheckDocuments::new(store).check()
+    }
+
+    fn initialized_store() -> (tempfile::TempDir, FilesystemProjectStoreAdapter) {
         let directory = tempfile::tempdir().unwrap();
-        let store = FilesystemStore::new(directory.path()).unwrap();
-        service::initialize(&store, "2026-11-09", embedded::SKILL_FILES).unwrap();
+        let store = FilesystemProjectStoreAdapter::new(directory.path()).unwrap();
+        initialize(&store, "2026-11-09").unwrap();
 
         (directory, store)
     }
@@ -723,10 +762,10 @@ mod tests {
                 .is_empty()
         );
 
-        service::initialize(&store, "2026-11-09", embedded::SKILL_FILES).unwrap();
+        initialize(&store, "2026-11-09").unwrap();
 
-        assert!(service::check(&store).unwrap().is_empty());
-        assert_eq!(service::list(&store).unwrap().len(), 1);
+        assert!(check(&store).unwrap().is_empty());
+        assert_eq!(list(&store).unwrap().len(), 1);
         assert_eq!(store.document("ADR-0001").unwrap().raw, original);
     }
 
@@ -734,7 +773,7 @@ mod tests {
     fn initialization_preserves_existing_specifications_and_their_sequence() {
         let (directory, store) = initialized_store();
         let body = SPECIFICATION_BODY;
-        let specification = service::create(
+        let specification = create(
             &store,
             Kind::Specification,
             "Project functionality".into(),
@@ -748,12 +787,12 @@ mod tests {
         let placeholder = directory.path().join("docs/specifications/.gitkeep");
 
         fs::remove_file(&placeholder).unwrap();
-        service::initialize(&store, "2026-11-09", embedded::SKILL_FILES).unwrap();
+        initialize(&store, "2026-11-09").unwrap();
 
         assert!(!placeholder.exists());
         assert_eq!(store.document("RFC-0001").unwrap().raw, specification.raw);
 
-        let next = service::create(
+        let next = create(
             &store,
             Kind::Specification,
             "More functionality".into(),
@@ -783,7 +822,7 @@ mod tests {
                     let store = Arc::clone(&store);
 
                     std::thread::spawn(move || {
-                        service::create(
+                        create(
                             store.as_ref(),
                             kind,
                             format!("Concurrent {kind} {index}"),
@@ -812,7 +851,7 @@ mod tests {
         let (_directory, store) = initialized_store();
         let body = SPECIFICATION_BODY;
 
-        service::create(
+        create(
             &store,
             Kind::Specification,
             "Existing functionality".into(),
@@ -829,7 +868,7 @@ mod tests {
             (Kind::Decision, DECISION_BODY, "ADR-0010"),
             (Kind::Specification, SPECIFICATION_BODY, "RFC-0013"),
         ] {
-            let created = service::create(
+            let created = create(
                 &store,
                 kind,
                 format!("New {kind}"),
@@ -849,7 +888,7 @@ mod tests {
             (Kind::Decision, DECISION_BODY, "ADR-0001"),
         ] {
             let (directory, store) = initialized_store();
-            service::create(
+            create(
                 &store,
                 kind,
                 "Removed record".into(),
@@ -864,8 +903,8 @@ mod tests {
                 }
             }
 
-            let reopened = FilesystemStore::new(directory.path()).unwrap();
-            let replacement = service::create(
+            let reopened = FilesystemProjectStoreAdapter::new(directory.path()).unwrap();
+            let replacement = create(
                 &reopened,
                 kind,
                 "First visible record".into(),
@@ -887,13 +926,13 @@ mod tests {
         fs::write(&destination, &existing).unwrap();
 
         assert!(
-            service::check(&store)
+            check(&store)
                 .unwrap()
                 .iter()
                 .any(|error| error.contains("duplicate"))
         );
         assert!(matches!(
-            service::create(
+            create(
                 &store,
                 Kind::Decision,
                 "Collision".into(),
@@ -910,7 +949,7 @@ mod tests {
 
         fs::remove_file(destination).unwrap();
 
-        let created = service::create(
+        let created = create(
             &store,
             Kind::Decision,
             "After collision".into(),
@@ -925,7 +964,7 @@ mod tests {
     #[test]
     fn superseding_requires_an_accepted_same_kind_replacement() {
         let (_directory, store) = initialized_store();
-        let replacement = service::create(
+        let replacement = create(
             &store,
             Kind::Decision,
             "A replacement decision".into(),
@@ -934,22 +973,27 @@ mod tests {
         )
         .unwrap();
 
-        service::change_status(&store, &replacement.metadata.id, Status::Proposed, None).unwrap();
-        service::change_status(&store, &replacement.metadata.id, Status::Accepted, None).unwrap();
+        let change_status = ChangeDocumentStatus::new(&store);
+        change_status
+            .change_status(&replacement.metadata.id, Status::Proposed, None)
+            .unwrap();
+        change_status
+            .change_status(&replacement.metadata.id, Status::Accepted, None)
+            .unwrap();
 
-        let superseded = service::change_status(
-            &store,
-            "ADR-0001",
-            Status::Superseded,
-            Some(&replacement.metadata.id),
-        )
-        .unwrap();
+        let superseded = change_status
+            .change_status(
+                "ADR-0001",
+                Status::Superseded,
+                Some(&replacement.metadata.id),
+            )
+            .unwrap();
 
         assert_eq!(
             superseded.metadata.superseded_by.as_deref(),
             Some(replacement.metadata.id.as_str())
         );
-        assert!(service::check(&store).unwrap().is_empty());
+        assert!(check(&store).unwrap().is_empty());
     }
 
     #[test]
@@ -965,14 +1009,14 @@ mod tests {
 
         fs::write(path, content).unwrap();
 
-        assert_eq!(service::list(&store).unwrap().len(), 2);
+        assert_eq!(list(&store).unwrap().len(), 2);
         assert!(store.document("ADR-0002").is_err());
     }
 
     #[test]
     fn discovery_requires_both_directories_except_during_initialization() {
         let directory = tempfile::tempdir().unwrap();
-        let store = FilesystemStore::new(directory.path()).unwrap();
+        let store = FilesystemProjectStoreAdapter::new(directory.path()).unwrap();
 
         fs::create_dir_all(directory.path().join("docs/decisions")).unwrap();
 
@@ -1037,7 +1081,7 @@ mod tests {
             fs::create_dir(directory.path().join("docs")).unwrap();
             symlink(outside.path(), directory.path().join("docs").join(kind)).unwrap();
 
-            let store = FilesystemStore::new(directory.path()).unwrap();
+            let store = FilesystemProjectStoreAdapter::new(directory.path()).unwrap();
             let files = [ProjectFile {
                 relative_path: "docs/decisions/0001-example.md".into(),
                 content: "document".into(),

@@ -1,9 +1,9 @@
 mod adapters;
-mod core;
-mod startup;
+mod hexagon;
+mod hosts;
 
 fn main() {
-    if let Err(error) = startup::cli::run() {
+    if let Err(error) = hosts::cli::run() {
         eprintln!("makespec: {}", sanitize_terminal_text(&error.to_string()));
         std::process::exit(1);
     }

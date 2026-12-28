@@ -1,401 +1,30 @@
-use std::collections::{BTreeMap, BTreeSet};
-
-use chrono::NaiveDate;
-
-use super::{
-    document::{
-        Document, DocumentSummary, Kind, NewDocument, Status, parse_id, slugify, update_metadata,
-        validate_document, validate_document_structure,
-    },
-    error::{MakespecError, Result},
+#[cfg(test)]
+use crate::hexagon::domain::document::{
+    Document, Kind, NewDocument, Status, slugify, validate_document, validate_document_structure,
 };
 
-const SEED_DECISION_TITLE: &str = "Use Makespec to manage decisions and specifications";
-
-#[derive(Clone, Debug)]
-pub(crate) struct ProjectFile {
-    pub relative_path: String,
-    pub content: String,
-    pub seed: Option<SeedIdentity>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct SeedIdentity {
-    pub id: String,
-    pub title: String,
-}
-
-impl SeedIdentity {
-    pub(crate) fn validate(&self, document: &Document, expected_path: &str) -> Result<()> {
-        if document.path != expected_path
-            || document.metadata.id != self.id
-            || document.metadata.title != self.title
-            || document.metadata.status != Status::Accepted
-        {
-            return Err(MakespecError::Invalid(format!(
-                "initialization conflict: existing {} does not match the accepted seed record",
-                document.path
-            )));
-        }
-
-        let errors = validate_document(document);
-
-        if !errors.is_empty() {
-            return Err(structure_error(
-                &format!("existing seed {} is invalid", self.id),
-                &errors,
-            ));
-        }
-
-        Ok(())
-    }
-}
-
-pub(crate) trait ProjectStore {
-    fn initialize(&self, files: &[ProjectFile]) -> Result<()>;
-    fn existing_documents(&self) -> Result<Vec<Document>>;
-    fn documents(&self) -> Result<Vec<Document>>;
-    fn catalog(&self) -> Result<Vec<DocumentSummary>>;
-    fn document(&self, id: &str) -> Result<Document>;
-    fn create_proposal(&self, new_document: NewDocument) -> Result<Document>;
-    fn replace(&self, previous: &Document, replacement: &Document) -> Result<()>;
-}
-
-pub(crate) fn initialize(
-    store: &impl ProjectStore,
-    date: &str,
-    skill_files: &[(&str, &str)],
-) -> Result<()> {
-    NaiveDate::parse_from_str(date, "%Y-%m-%d")
-        .map_err(|_| MakespecError::Invalid(format!("invalid initialization date `{date}`")))?;
-
-    let decision = seed_document(
-        Kind::Decision,
-        SEED_DECISION_TITLE,
-        date,
-        decision_seed_body(),
-    )?;
-    let errors = validate_document(&decision);
-
-    if !errors.is_empty() {
-        return Err(structure_error(
-            &format!("built-in seed {} is invalid", decision.metadata.id),
-            &errors,
-        ));
-    }
-
-    let mut files = vec![ProjectFile {
-        relative_path: decision.path.clone(),
-        content: decision.raw.clone(),
-        seed: Some(seed_identity(&decision)),
-    }];
-
-    for (relative_path, content) in skill_files {
-        files.push(ProjectFile {
-            relative_path: format!(".agents/skills/makespec/{relative_path}"),
-            content: (*content).to_string(),
-            seed: None,
-        });
-    }
-
-    let existing = store.existing_documents()?;
-
-    if !existing.iter().any(|document| {
-        document
-            .metadata
-            .id
-            .starts_with(Kind::Specification.id_prefix())
-    }) {
-        files.push(ProjectFile {
-            relative_path: "docs/specifications/.gitkeep".into(),
-            content: String::new(),
-            seed: None,
-        });
-    }
-
-    if let Some(document) = existing
-        .iter()
-        .find(|document| document.metadata.id == decision.metadata.id)
-    {
-        seed_identity(&decision).validate(document, &decision.path)?;
-        files.retain(|file| file.relative_path != document.path);
-    }
-
-    store.initialize(&files)
-}
-
-fn seed_identity(document: &Document) -> SeedIdentity {
-    SeedIdentity {
-        id: document.metadata.id.clone(),
-        title: document.metadata.title.clone(),
-    }
-}
-
-pub(crate) fn create(
-    store: &impl ProjectStore,
-    kind: Kind,
-    title: String,
-    body: String,
-    date: &str,
-) -> Result<Document> {
-    if body.trim_start().starts_with("---") {
-        return Err(MakespecError::Invalid(
-            "new accepts only the Markdown body; omit YAML front matter".into(),
-        ));
-    }
-
-    let slug = slugify(&title)?;
-    let new_document = NewDocument {
-        kind,
-        title,
-        slug,
-        date: date.to_string(),
-        body,
-    };
-    let validation_document = new_document.build(1, Status::Proposed)?;
-
-    let errors = validate_document_structure(&validation_document);
-
-    if !errors.is_empty() {
-        return Err(structure_error("document structure is invalid", &errors));
-    }
-
-    store.create_proposal(new_document)
-}
-
-pub(crate) fn list(store: &impl ProjectStore) -> Result<Vec<DocumentSummary>> {
-    store.catalog()
-}
-
-pub(crate) fn change_status(
-    store: &impl ProjectStore,
-    id: &str,
-    next_status: Status,
-    superseded_by: Option<&str>,
-) -> Result<Document> {
-    if next_status != Status::Superseded && superseded_by.is_some() {
-        return Err(MakespecError::Invalid(
-            "a replacement ID is only valid when setting status to `superseded`".into(),
-        ));
-    }
-
-    if next_status == Status::Superseded && superseded_by.is_none() {
-        return Err(MakespecError::Invalid(
-            "superseding a document requires a replacement ID".into(),
-        ));
-    }
-
-    let current = store.document(id)?;
-
-    if current.metadata.status == next_status {
-        if let Some(target) = superseded_by
-            && current.metadata.superseded_by.as_deref() != Some(target)
-        {
-            return Err(MakespecError::Invalid(format!(
-                "{id} is already superseded by a different document"
-            )));
-        }
-
-        return Ok(current);
-    }
-
-    if !current.metadata.status.can_transition_to(next_status) {
-        return Err(MakespecError::Invalid(format!(
-            "cannot change `{id}` from {} to {next_status}",
-            current.metadata.status
-        )));
-    }
-
-    let mut metadata = current.metadata.clone();
-    metadata.status = next_status;
-    metadata.superseded_by = None;
-
-    if next_status == Status::Superseded {
-        let target_id = superseded_by.expect("checked above");
-        let (target_kind, _) = parse_id(target_id)?;
-        let (current_kind, _) = current.metadata.validate()?;
-
-        if target_kind != current_kind.id_prefix() || target_id == id {
-            return Err(MakespecError::Invalid(format!(
-                "`{target_id}` must be a different {} document",
-                current_kind.as_str()
-            )));
-        }
-
-        let documents = store.catalog()?;
-        let target = documents
-            .iter()
-            .find(|document| document.metadata.id == target_id)
-            .ok_or_else(|| MakespecError::NotFound(target_id.to_string()))?;
-
-        if target.metadata.status != Status::Accepted {
-            return Err(MakespecError::Invalid(format!(
-                "replacement `{target_id}` must be accepted first"
-            )));
-        }
-
-        metadata.superseded_by = Some(target_id.to_string());
-    }
-
-    let replacement = update_metadata(&current, metadata)?;
-
-    if next_status == Status::Accepted {
-        let errors = validate_document(&replacement);
-
-        if !errors.is_empty() {
-            return Err(structure_error(
-                &format!("cannot set {id} to {next_status}"),
-                &errors,
-            ));
-        }
-    }
-
-    store.replace(&current, &replacement)?;
-
-    Ok(replacement)
-}
-
-pub(crate) fn check(store: &impl ProjectStore) -> Result<Vec<String>> {
-    let documents = store.documents()?;
-    let mut errors = Vec::new();
-    let mut by_id = BTreeMap::new();
-
-    for document in &documents {
-        let path = &document.path;
-
-        match document.metadata.validate() {
-            Ok((kind, number)) => {
-                let expected_prefix = format!("docs/{}/{number:04}-", kind.directory());
-                let valid_filename = path
-                    .strip_prefix(&expected_prefix)
-                    .and_then(|filename| filename.strip_suffix(".md"))
-                    .is_some_and(|slug| {
-                        slugify(slug).is_ok_and(|normalized_slug| normalized_slug == slug)
-                    });
-
-                if !valid_filename {
-                    errors.push(format!(
-                        "{path}: filename must start with `{expected_prefix}` and end in a kebab-case `.md` slug"
-                    ));
-                }
-
-                if by_id
-                    .insert(document.metadata.id.as_str(), document)
-                    .is_some()
-                {
-                    errors.push(format!(
-                        "{path}: duplicate {} identifier number {number:04}",
-                        kind.as_str()
-                    ));
-                }
-
-                errors.extend(
-                    validate_document(document)
-                        .into_iter()
-                        .map(|error| format!("{path}: {error}")),
-                );
-            }
-            Err(error) => errors.push(format!("{path}: {error}")),
-        }
-    }
-
-    for document in &documents {
-        let metadata = &document.metadata;
-        let Some(target_id) = metadata.superseded_by.as_deref() else {
-            continue;
-        };
-
-        match by_id.get(target_id) {
-            Some(target)
-                if matches!(
-                    target.metadata.status,
-                    Status::Accepted | Status::Deprecated | Status::Superseded
-                ) => {}
-            Some(_) => errors.push(format!(
-                "{}: supersession target `{target_id}` has an invalid status",
-                document.path
-            )),
-            None => errors.push(format!(
-                "{}: supersession target `{target_id}` does not exist",
-                document.path
-            )),
-        }
-
-        if supersession_reaches(target_id, &metadata.id, &by_id) {
-            errors.push(format!(
-                "{}: supersession chain contains a cycle",
-                document.path
-            ));
-        }
-    }
-
-    Ok(errors)
-}
-
-fn supersession_reaches(start: &str, sought: &str, documents: &BTreeMap<&str, &Document>) -> bool {
-    let mut current = start;
-    let mut visited = BTreeSet::new();
-
-    while visited.insert(current) {
-        if current == sought {
-            return true;
-        }
-
-        let Some(next) = documents
-            .get(current)
-            .and_then(|document| document.metadata.superseded_by.as_deref())
-        else {
-            return false;
-        };
-
-        current = next;
-    }
-
-    true
-}
-
-fn seed_document(kind: Kind, title: &str, date: &str, body: &str) -> Result<Document> {
-    NewDocument {
-        kind,
-        title: title.to_string(),
-        slug: slugify(title)?,
-        date: date.to_string(),
-        body: body.to_string(),
-    }
-    .build(1, Status::Accepted)
-}
-
-fn structure_error(context: &str, errors: &[String]) -> MakespecError {
-    MakespecError::Invalid(format!("{context}: {}", errors.join("; ")))
-}
-
-fn decision_seed_body() -> &'static str {
-    r#"## Context
-
-Contributors need a shared way to document proposed functionality and preserve the reasoning behind focused choices. Humans and coding agents need to find and review these records in the repository.
-
-## Decision
-
-Use Makespec to create, validate, and manage the lifecycle of decisions and specifications stored as Markdown. Makespec relies on the architecture decision record (ADR) format for focused decisions and the request for comments (RFC) format for functionality specifications, including product requirements documents (PRDs).
-
-Keep decisions in `docs/decisions/` and specifications in `docs/specifications/`. Contributors may write and edit content with ordinary editors or agent tools.
-
-## Consequences
-
-Contributors gain stable references and a shared lifecycle. They must keep records current and validate changes with `makespec check`. Makespec becomes a contributor tool, but reading the records does not require the binary. Contributors can review and version records in Git.
-
-Follow the installed skill, templates, and command reference for authoring and review rather than maintaining a separate workflow specification.
-
-## References
-
-- [Contribution workflow](../../.agents/skills/makespec/SKILL.md#workflow) defines authoring, planning, and approval boundaries.
-- [Decision template](../../.agents/skills/makespec/references/decision-template.md) and [specification template](../../.agents/skills/makespec/references/specification-template.md) define record structure.
-- [Command reference](../../.agents/skills/makespec/references/cli.md) defines syntax and lifecycle transitions."#
-}
+pub mod change_document_status;
+pub mod check_documents;
+pub mod create_document;
+pub mod initialize;
+pub mod list_documents;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::hexagon::domain::error::Result;
+
+    fn seed_document(kind: Kind, title: &str, date: &str, body: &str) -> Result<Document> {
+        NewDocument {
+            kind,
+            title: title.to_string(),
+            slug: slugify(title)?,
+            date: date.to_string(),
+            body: body.to_string(),
+        }
+        .build(1, Status::Accepted)
+    }
 
     fn complete_specification_body() -> &'static str {
         r#"## Context
@@ -578,11 +207,13 @@ Create proposals from the bundled template and run `makespec check` after edits.
         for (kind, body) in [
             (
                 Kind::Decision,
-                include_str!("../../.agents/skills/makespec/references/decision-template.md"),
+                include_str!("../../../.agents/skills/makespec/references/decision-template.md"),
             ),
             (
                 Kind::Specification,
-                include_str!("../../.agents/skills/makespec/references/specification-template.md"),
+                include_str!(
+                    "../../../.agents/skills/makespec/references/specification-template.md"
+                ),
             ),
         ] {
             let mut new_document = NewDocument {

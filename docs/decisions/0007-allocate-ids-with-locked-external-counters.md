@@ -25,6 +25,6 @@ The cache must remain writable. Deleting counter state or changing the canonical
 
 ## References
 
-- [Filesystem adapter](../../src/adapters/filesystem.rs) implements locking, cache identity, and counter persistence.
-- [Document rules](../../src/core/document.rs) define canonical IDs and numeric bounds.
-- [Filesystem tests](../../src/adapters/filesystem.rs) cover concurrent allocation and gaps after failed publication.
+- [Filesystem adapter](../../src/adapters/filesystem/filesystem_project_store.rs) implements locking, cache identity, and counter persistence.
+- [Document rules](../../src/hexagon/domain/document.rs) define canonical IDs and numeric bounds.
+- [Filesystem tests](../../src/adapters/filesystem/filesystem_project_store.rs) cover concurrent allocation and gaps after failed publication.

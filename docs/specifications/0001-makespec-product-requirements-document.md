@@ -60,7 +60,7 @@ This specification compares two ways to manage project records: a template-drive
 | FR-007 | Partially meets - Contributors can browse files, but no record-aware metadata listing is supplied. | Fully meets - The list command reports record IDs, statuses, and paths. |
 | FR-008 | Partially meets - Authors can change status text, but the workflow does not enforce transitions or replacement eligibility. | Fully meets - Lifecycle rules reject invalid transitions and require an accepted same-kind replacement when superseding. |
 | NFR-001 | Does not meet - The workflow supplies no record-specific input limits or metadata-only listing. | Fully meets - Bounded reads enforce the documented limits, and catalog discovery reads metadata without document bodies. |
-| NFR-002 | Does not meet - The workflow supplies no reusable document-rule implementation or isolated storage boundary. | Fully meets - Core rules are I/O-free, use cases access storage through a port, and adapters handle filesystem and terminal effects. |
+| NFR-002 | Does not meet - The workflow supplies no reusable document-rule implementation or isolated storage boundary. | Fully meets - Core rules are I/O-free, use cases access storage through a port, adapters handle filesystem and embedded assets, and the CLI host owns terminal effects. |
 | NFR-004 | Does not meet - The workflow supplies no record-management binary, CI checks, or release archives. | Fully meets - CI and release workflows define platform checks, native archives, and SHA-256 checksums. |
 | C-001 | FAIL - The workflow provides no standalone Rust binary. | PASS - One Cargo binary uses local files and the user cache without a service, database, or project configuration. |
 | C-002 | PASS - The workflow uses Markdown templates and Git without network calls, content execution, telemetry, plugins, or automatic updates. | PASS - The CLI has no network, provider, content-execution, telemetry, plugin, or automatic-update facilities. |
@@ -115,10 +115,9 @@ Use normal workspace tools for body edits. Before replacing a record, compare it
 
 Keep one Cargo binary and the existing hexagonal boundaries:
 
-- `src/core/document.rs` owns document construction, parsing, and validation.
-- `src/core/service.rs` owns use cases and the `ProjectStore` port.
-- `src/adapters/` implements filesystem access and supplies embedded skill assets.
-- `src/startup/cli.rs` composes adapters and handles terminal input/output.
+- `src/hexagon/` owns document rules, use cases, and driver/driven ports.
+- `src/adapters/` implements filesystem access and embedded assets.
+- `src/hosts/cli.rs` parses terminal input, composes the driven adapters and use cases, and dispatches commands.
 
 Pass the operation date into use cases. Keep filesystem and terminal effects outside document rules; test pure rules without I/O and storage workflows with temporary directories. Add no public library, provider interface, generic repository framework, or speculative abstraction.
 
@@ -163,5 +162,5 @@ Removing the tool requires no data export. Records remain ordinary Markdown avai
 - [Decision template](../../.agents/skills/makespec/references/decision-template.md) and [specification template](../../.agents/skills/makespec/references/specification-template.md) define body structure and comparison grammar.
 - [Makespec skill](../../.agents/skills/makespec/SKILL.md) defines authoring, planning, and approval boundaries.
 - [Contribution guide](../../CONTRIBUTING.md) defines development checks, benchmarks, and releases.
-- [Document rules](../../src/core/document.rs), [core workflows](../../src/core/service.rs), and [filesystem adapter](../../src/adapters/filesystem.rs) implement the product contracts.
+- [Document rules](../../src/hexagon/domain/document.rs), [core workflows](../../src/hexagon/use_cases/mod.rs), and [filesystem adapter](../../src/adapters/filesystem/filesystem_project_store.rs) implement the product contracts.
 - [CLI tests](../../tests/cli.rs) and [CI workflow](../../.github/workflows/ci.yml) provide executable checks.
