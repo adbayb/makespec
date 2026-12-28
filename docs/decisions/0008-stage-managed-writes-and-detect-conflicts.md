@@ -28,4 +28,4 @@ Initialization is not a multi-file transaction. Advisory locks coordinate Makesp
 ## References
 
 - [Filesystem adapter](../../src/adapters/filesystem/filesystem_project_store.rs) implements staging, exclusive creation, replacement checks, and rollback.
-- [Core workflows](../../src/hexagon/use_cases/mod.rs) validate initialization and acceptance before publication.
+- [Use cases](../../src/hexagon/use_cases/mod.rs) validate initialization and acceptance before publication.

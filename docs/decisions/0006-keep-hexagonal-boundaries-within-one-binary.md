@@ -16,10 +16,10 @@ Document rules and lifecycle policies need tests that do not depend on terminal 
 Keep lightweight hexagonal boundaries within the single Cargo binary:
 
 - src/hexagon/ owns document rules, use cases, and driver/driven ports.
-- src/adapters/ implements filesystem access, embedded assets, and CLI parsing.
-- src/hosts/cli.rs composes the driven adapter, use cases, and CLI adapter.
+- src/adapters/ implements filesystem access and embedded assets.
+- src/hosts/cli.rs parses terminal input, composes the driven adapters and use cases, and dispatches commands.
 
-Pass the operation date into use cases. Keep direct filesystem and terminal access in adapters. Add no public library, provider interface, generic repository framework, or speculative abstraction.
+Pass the operation date into use cases. Keep direct filesystem access in adapters and direct terminal access in the CLI host. Add no public library, provider interface, generic repository framework, or speculative abstraction.
 
 ## Consequences
 
@@ -31,4 +31,4 @@ The storage port adds an internal boundary that contributors must preserve. Keep
 
 - [Contributor instructions](../../AGENTS.md) define repository coding and check requirements.
 - [Contribution conventions](../../CONTRIBUTING.md) require the existing hexagonal boundaries.
-- [Core workflows and storage port](../../src/hexagon/use_cases/mod.rs) define the dependency boundary.
+- [Use cases and storage port](../../src/hexagon/use_cases/mod.rs) define the dependency boundary.

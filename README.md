@@ -158,14 +158,27 @@ The skill guides agents through project-record work. Read its [workflow](.agents
 
 ## 🏗️ Architecture
 
-The CLI calls core workflows and document rules through a hexagonal design. The filesystem adapter implements the storage port:
+The CLI host composes the use cases and document rules through a hexagonal design. The filesystem and embedded adapters implement driven ports:
 
 ```mermaid
 flowchart LR
-    CLI["CLI"] --> Workflows["Core workflows"]
-    Workflows --> Rules["Document rules"]
-    Workflows --> Port["ProjectStore port"]
-    Filesystem["Filesystem adapter"] -. implements .-> Port
+    Host["CLI host"] --> Initialize["Initialize"]
+    Host --> Create["Create document"]
+    Host --> List["List documents"]
+    Host --> Status["Change document status"]
+    Host --> Check["Check documents"]
+    Initialize --> Rules["Document rules"]
+    Create --> Rules
+    Status --> Rules
+    Check --> Rules
+    Initialize --> ProjectStore["ProjectStorePort"]
+    Create --> ProjectStore
+    List --> ProjectStore
+    Status --> ProjectStore
+    Check --> ProjectStore
+    Initialize --> SkillFiles["SkillFilesPort"]
+    Filesystem["FilesystemProjectStoreAdapter"] -. implements .-> ProjectStore
+    Embedded["EmbeddedSkillFilesAdapter"] -. implements .-> SkillFiles
     Filesystem --> Records["Markdown records"]
 ```
 

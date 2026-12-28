@@ -9,13 +9,13 @@ status: accepted
 
 ## Context
 
-Developers and coding agents need the same record creation and validation rules. Embedding model providers, credentials, editors, or a terminal UI would add separate configuration and interaction paths to the binary.
+Developers and coding agents need the same record creation and validation rules. Embedding model providers, credentials, editors, or an interactive terminal UI would add separate configuration and interaction paths to the binary.
 
 ## Decision
 
 Expose a non-interactive CLI with init, new, list, status, and check. Let agents prepare Markdown with their workspace tools and pipe document bodies to new. Install a skill that explains formats, planning, and approval boundaries.
 
-Keep model-provider calls, editor launching, and terminal UI behavior outside the binary. Bare invocation prints help without reading stdin. New requires piped UTF-8 input and fails when stdin is a terminal.
+Keep model-provider calls, editor launching, and interactive terminal UI behavior outside the binary. Bare invocation prints help without reading stdin. New requires piped UTF-8 input and fails when stdin is a terminal.
 
 Agents use accepted specifications and decisions to inform plans. Reading or accepting a record does not authorize implementation, and creating a proposal does not authorize acceptance.
 

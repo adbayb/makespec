@@ -107,4 +107,8 @@ fn structure_is_flattened_with_hexagon_adapters_and_host() {
         !root.join("src/modules").exists(),
         "one-module projects must not have a modules folder"
     );
+    assert!(
+        !root.join("src/adapters/cli").exists(),
+        "CLI concerns must live in src/hosts rather than src/adapters"
+    );
 }
