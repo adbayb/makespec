@@ -26,5 +26,5 @@ Repositories cannot customize managed locations. A future layout change requires
 ## References
 
 - [Directory mapping](../../src/hexagon/domain/document.rs) defines each kind's managed directory.
-- [CLI adapter](../../src/adapters/cli/terminal.rs) uses the current directory as the project root.
-- [Embedded skill assets](../../src/adapters/embedded/skill_files.rs) define the installed skill files.
+- [CLI host](../../src/hosts/cli.rs) uses the current directory as the project root.
+- [Embedded skill assets](../../src/adapters/embedded/embedded_skill_files.rs) define the installed skill files.

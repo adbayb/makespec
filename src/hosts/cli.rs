@@ -1,13 +1,17 @@
-use std::env;
+use std::{
+    env,
+    io::{self, IsTerminal, Read},
+};
+
+use clap::{CommandFactory, Parser, Subcommand};
 
 use crate::{
     adapters::{
-        cli::terminal::{CommandLine, TerminalCliAdapter},
-        embedded::skill_files::EmbeddedSkillFilesAdapter,
-        filesystem::project_store::FilesystemProjectStoreAdapter,
+        embedded::embedded_skill_files::EmbeddedSkillFilesAdapter,
+        filesystem::filesystem_project_store::FilesystemProjectStoreAdapter,
     },
     hexagon::{
-        domain::document::{DocumentSummary, today},
+        domain::document::{DocumentSummary, Kind, MAX_DOCUMENT_BYTES, Status, today},
         domain::error::{MakespecError, Result},
         ports::driver::{
             change_document_status::ChangeDocumentStatusPort, check_documents::CheckDocumentsPort,
@@ -22,9 +26,45 @@ use crate::{
     sanitize_terminal_text,
 };
 
+#[derive(Parser)]
+#[command(
+    name = "makespec",
+    version,
+    disable_version_flag = true,
+    disable_help_subcommand = true,
+    about = "Manage decisions and specifications in your repository"
+)]
+struct Cli {
+    #[arg(short = 'v', long, action = clap::ArgAction::Version)]
+    version: Option<bool>,
+    #[command(subcommand)]
+    command: Option<CommandLine>,
+}
+
+#[derive(Subcommand)]
+enum CommandLine {
+    Init,
+    New {
+        #[arg(value_name = "decision|specification")]
+        kind: Kind,
+        title: String,
+    },
+    List,
+    Status {
+        id: String,
+        status: Status,
+        replacement_id: Option<String>,
+    },
+    Check,
+}
+
 pub fn run() -> Result<()> {
-    let terminal = TerminalCliAdapter::new();
-    let Some(command) = terminal.parse()? else {
+    let cli = Cli::parse();
+
+    let Some(command) = cli.command else {
+        Cli::command().print_help()?;
+        println!();
+
         return Ok(());
     };
 
@@ -47,7 +87,7 @@ pub fn run() -> Result<()> {
             );
         }
         CommandLine::New { kind, title } => {
-            let body = terminal.read_stdin_bounded()?;
+            let body = read_stdin_bounded()?;
             let document = create_document.create(kind, title, body, &today())?;
 
             println!("Created {} ({})", document.metadata.id, document.path);
@@ -130,4 +170,27 @@ fn print_document_list(documents: &[DocumentSummary]) {
             println!("    Path: {}", sanitize_terminal_text(&document.path));
         }
     }
+}
+
+fn read_stdin_bounded() -> Result<String> {
+    if io::stdin().is_terminal() {
+        return Err(MakespecError::Invalid(
+            "new reads a Markdown body from stdin; pipe a Markdown body into the command".into(),
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    io::stdin()
+        .take(MAX_DOCUMENT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+
+    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
+        return Err(MakespecError::Invalid(format!(
+            "stdin body exceeds {} bytes",
+            MAX_DOCUMENT_BYTES
+        )));
+    }
+
+    String::from_utf8(bytes)
+        .map_err(|_| MakespecError::Invalid("stdin body must be valid UTF-8".into()))
 }

@@ -1,1 +1,1 @@
-pub mod skill_files;
+pub mod embedded_skill_files;
