@@ -1,4 +1,6 @@
-pub const SKILL_FILES: &[(&str, &str)] = &[
+use crate::hexagon::ports::driven::skill_files::SkillFilesPort;
+
+const SKILL_FILES: &[(&str, &str)] = &[
     (
         "SKILL.md",
         include_str!("../../../.agents/skills/makespec/SKILL.md"),
@@ -20,3 +22,17 @@ pub const SKILL_FILES: &[(&str, &str)] = &[
         include_str!("../../../.agents/skills/makespec/references/writing.md"),
     ),
 ];
+
+pub(crate) struct EmbeddedSkillFilesAdapter;
+
+impl EmbeddedSkillFilesAdapter {
+    pub(crate) fn new() -> Self {
+        Self
+    }
+}
+
+impl SkillFilesPort for EmbeddedSkillFilesAdapter {
+    fn get_files(&self) -> &'static [(&'static str, &'static str)] {
+        SKILL_FILES
+    }
+}

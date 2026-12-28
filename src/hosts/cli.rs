@@ -2,9 +2,9 @@ use std::env;
 
 use crate::{
     adapters::{
-        cli::terminal::{CommandLine, parse, read_stdin_bounded},
-        embedded::makespec_files,
-        filesystem::filesystem_project_store::FilesystemProjectStoreAdapter,
+        cli::terminal_cli_adapter::{CommandLine, TerminalCliAdapter},
+        embedded::embedded_skill_files_adapter::EmbeddedSkillFilesAdapter,
+        filesystem::filesystem_project_store_adapter::FilesystemProjectStoreAdapter,
     },
     hexagon::{
         domain::document::{DocumentSummary, today},
@@ -23,13 +23,15 @@ use crate::{
 };
 
 pub fn run() -> Result<()> {
-    let Some(command) = parse()? else {
+    let terminal = TerminalCliAdapter::new();
+    let Some(command) = terminal.parse()? else {
         return Ok(());
     };
 
     let path = env::current_dir()?;
     let store = FilesystemProjectStoreAdapter::new(&path)?;
-    let initialize = Initialize::new(&store);
+    let skill_files = EmbeddedSkillFilesAdapter::new();
+    let initialize = Initialize::new(&store, &skill_files);
     let create_document = CreateDocument::new(&store);
     let list_documents = ListDocuments::new(&store);
     let change_document_status = ChangeDocumentStatus::new(&store);
@@ -37,7 +39,7 @@ pub fn run() -> Result<()> {
 
     match command {
         CommandLine::Init => {
-            initialize.initialize(&today(), makespec_files::SKILL_FILES)?;
+            initialize.initialize(&today())?;
 
             println!(
                 "Initialized Makespec in {}",
@@ -45,7 +47,7 @@ pub fn run() -> Result<()> {
             );
         }
         CommandLine::New { kind, title } => {
-            let body = read_stdin_bounded()?;
+            let body = terminal.read_stdin_bounded()?;
             let document = create_document.create(kind, title, body, &today())?;
 
             println!("Created {} ({})", document.metadata.id, document.path);

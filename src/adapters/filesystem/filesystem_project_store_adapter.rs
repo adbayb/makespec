@@ -694,7 +694,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        adapters::embedded,
+        adapters::embedded::embedded_skill_files_adapter::EmbeddedSkillFilesAdapter,
         hexagon::{
             domain::document::{Document, DocumentSummary, Kind, Status},
             domain::error::Result,
@@ -714,12 +714,9 @@ mod tests {
     const DECISION_BODY: &str = "## Context\n\nA focused decision is needed.\n\n## Decision\n\nUse the proposed approach.\n\n## Consequences\n\nThe choice is documented.";
     const SPECIFICATION_BODY: &str = "## Context\n\nBrowse local records.\n\n## Requirements and constraints\n\n### Requirements\n\n| ID | Priority | Requirement |\n| --- | --- | --- |\n| FR-001 | MUST | Browse record titles. |\n\n## Options\n\n| Criterion ID | List view | Card view |\n| --- | --- | --- |\n| FR-001 | | |";
 
-    fn initialize(
-        store: &FilesystemProjectStoreAdapter,
-        date: &str,
-        skill_files: &[(&str, &str)],
-    ) -> Result<()> {
-        Initialize::new(store).initialize(date, skill_files)
+    fn initialize(store: &FilesystemProjectStoreAdapter, date: &str) -> Result<()> {
+        let skill_files = EmbeddedSkillFilesAdapter::new();
+        Initialize::new(store, &skill_files).initialize(date)
     }
 
     fn create(
@@ -743,7 +740,7 @@ mod tests {
     fn initialized_store() -> (tempfile::TempDir, FilesystemProjectStoreAdapter) {
         let directory = tempfile::tempdir().unwrap();
         let store = FilesystemProjectStoreAdapter::new(directory.path()).unwrap();
-        initialize(&store, "2026-11-09", embedded::makespec_files::SKILL_FILES).unwrap();
+        initialize(&store, "2026-11-09").unwrap();
 
         (directory, store)
     }
@@ -765,7 +762,7 @@ mod tests {
                 .is_empty()
         );
 
-        initialize(&store, "2026-11-09", embedded::makespec_files::SKILL_FILES).unwrap();
+        initialize(&store, "2026-11-09").unwrap();
 
         assert!(check(&store).unwrap().is_empty());
         assert_eq!(list(&store).unwrap().len(), 1);
@@ -790,7 +787,7 @@ mod tests {
         let placeholder = directory.path().join("docs/specifications/.gitkeep");
 
         fs::remove_file(&placeholder).unwrap();
-        initialize(&store, "2026-11-09", embedded::makespec_files::SKILL_FILES).unwrap();
+        initialize(&store, "2026-11-09").unwrap();
 
         assert!(!placeholder.exists());
         assert_eq!(store.document("RFC-0001").unwrap().raw, specification.raw);

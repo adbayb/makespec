@@ -1,1 +1,1 @@
-pub mod makespec_files;
+pub mod embedded_skill_files_adapter;

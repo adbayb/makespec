@@ -4,7 +4,10 @@ use crate::hexagon::{
     domain::document::{Document, Kind, NewDocument, Status, slugify, validate_document},
     domain::error::{MakespecError, Result},
     ports::{
-        driven::project_store::{ProjectFile, ProjectStorePort, SeedIdentity},
+        driven::{
+            project_store::{ProjectFile, ProjectStorePort, SeedIdentity},
+            skill_files::SkillFilesPort,
+        },
         driver::initialize::InitializePort,
     },
 };
@@ -13,16 +16,20 @@ const SEED_DECISION_TITLE: &str = "Use Makespec to manage decisions and specific
 
 pub(crate) struct Initialize<'a> {
     store: &'a dyn ProjectStorePort,
+    skill_files: &'a dyn SkillFilesPort,
 }
 
 impl<'a> Initialize<'a> {
-    pub(crate) fn new(store: &'a dyn ProjectStorePort) -> Self {
-        Self { store }
+    pub(crate) fn new(
+        store: &'a dyn ProjectStorePort,
+        skill_files: &'a dyn SkillFilesPort,
+    ) -> Self {
+        Self { store, skill_files }
     }
 }
 
 impl InitializePort for Initialize<'_> {
-    fn initialize(&self, date: &str, skill_files: &[(&str, &str)]) -> Result<()> {
+    fn initialize(&self, date: &str) -> Result<()> {
         NaiveDate::parse_from_str(date, "%Y-%m-%d")
             .map_err(|_| MakespecError::Invalid(format!("invalid initialization date `{date}`")))?;
 
@@ -48,7 +55,7 @@ impl InitializePort for Initialize<'_> {
             seed: Some(seed_identity(&decision)),
         }];
 
-        for (relative_path, content) in skill_files {
+        for (relative_path, content) in self.skill_files.get_files() {
             files.push(ProjectFile {
                 relative_path: format!(".agents/skills/makespec/{relative_path}"),
                 content: (*content).to_string(),

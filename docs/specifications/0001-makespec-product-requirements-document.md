@@ -162,5 +162,5 @@ Removing the tool requires no data export. Records remain ordinary Markdown avai
 - [Decision template](../../.agents/skills/makespec/references/decision-template.md) and [specification template](../../.agents/skills/makespec/references/specification-template.md) define body structure and comparison grammar.
 - [Makespec skill](../../.agents/skills/makespec/SKILL.md) defines authoring, planning, and approval boundaries.
 - [Contribution guide](../../CONTRIBUTING.md) defines development checks, benchmarks, and releases.
-- [Document rules](../../src/hexagon/domain/document.rs), [core workflows](../../src/hexagon/use_cases/mod.rs), and [filesystem adapter](../../src/adapters/filesystem/filesystem_project_store.rs) implement the product contracts.
+- [Document rules](../../src/hexagon/domain/document.rs), [core workflows](../../src/hexagon/use_cases/mod.rs), and [filesystem adapter](../../src/adapters/filesystem/filesystem_project_store_adapter.rs) implement the product contracts.
 - [CLI tests](../../tests/cli.rs) and [CI workflow](../../.github/workflows/ci.yml) provide executable checks.

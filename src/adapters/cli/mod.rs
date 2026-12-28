@@ -1,1 +1,1 @@
-pub mod terminal;
+pub mod terminal_cli_adapter;
