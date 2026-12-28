@@ -1,6 +1,6 @@
 use crate::hexagon::{
     domain::document::{Document, Kind, NewDocument, Status, slugify, validate_document_structure},
-    error::{MakespecError, Result},
+    domain::error::{MakespecError, Result},
     ports::{driven::project_store::ProjectStorePort, driver::create_document::CreateDocumentPort},
 };
 

@@ -57,6 +57,18 @@ fn adapters_do_not_import_the_composition_root() {
 }
 
 #[test]
+fn domain_errors_do_not_import_infrastructure_types() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let error = fs::read_to_string(root.join("src/hexagon/domain/error.rs")).unwrap();
+
+    assert!(!error.contains("std::io"), "domain errors import I/O");
+    assert!(
+        !error.contains("serde_yaml_ng"),
+        "domain errors import YAML infrastructure"
+    );
+}
+
+#[test]
 fn structure_is_flattened_with_hexagon_adapters_and_host() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let required = [

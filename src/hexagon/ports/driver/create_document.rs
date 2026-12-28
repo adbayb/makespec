@@ -1,6 +1,6 @@
 use crate::hexagon::{
     domain::document::{Document, Kind},
-    error::Result,
+    domain::error::Result,
 };
 
 pub(crate) trait CreateDocumentPort {

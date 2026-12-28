@@ -13,7 +13,7 @@ pub mod list_documents;
 mod tests {
     use super::*;
 
-    use crate::hexagon::error::Result;
+    use crate::hexagon::domain::error::Result;
 
     fn seed_document(kind: Kind, title: &str, date: &str, body: &str) -> Result<Document> {
         NewDocument {

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::hexagon::{
     domain::document::{Document, Status, slugify, validate_document},
-    error::Result,
+    domain::error::Result,
     ports::{driven::project_store::ProjectStorePort, driver::check_documents::CheckDocumentsPort},
 };
 

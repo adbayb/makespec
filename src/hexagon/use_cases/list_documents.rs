@@ -1,6 +1,6 @@
 use crate::hexagon::{
     domain::document::DocumentSummary,
-    error::Result,
+    domain::error::Result,
     ports::{driven::project_store::ProjectStorePort, driver::list_documents::ListDocumentsPort},
 };
 

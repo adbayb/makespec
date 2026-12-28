@@ -1,6 +1,6 @@
 use crate::hexagon::{
     domain::document::{Document, DocumentSummary, NewDocument},
-    error::Result,
+    domain::error::Result,
 };
 
 #[derive(Clone, Debug)]

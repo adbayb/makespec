@@ -13,7 +13,7 @@ use crate::hexagon::{
         Document, DocumentSummary, Kind, MAX_DOCUMENT_BYTES, NewDocument, Status, parse_document,
         parse_id, parse_metadata_prefix,
     },
-    error::{MakespecError, Result},
+    domain::error::{MakespecError, Result},
     ports::driven::project_store::{ProjectFile, ProjectStorePort},
 };
 
@@ -72,7 +72,7 @@ impl FilesystemProjectStoreAdapter {
 
         match (result, unlock_result) {
             (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(MakespecError::Io(error)),
+            (Ok(_), Err(error)) => Err(error.into()),
             (Ok(value), Ok(())) => Ok(value),
         }
     }
@@ -266,13 +266,13 @@ impl FilesystemProjectStoreAdapter {
     }
 
     fn read_counters(&self, state_path: &Path) -> Result<Counters> {
-        let content = match read_bounded(state_path, MAX_STATE_BYTES) {
-            Ok(content) => content,
-            Err(MakespecError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Counters::default());
-            }
-            Err(error) => return Err(error),
-        };
+        if fs::symlink_metadata(state_path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(Counters::default());
+        }
+
+        let content = read_bounded(state_path, MAX_STATE_BYTES)?;
 
         let mut counters = Counters::default();
         let mut seen = std::collections::BTreeSet::new();
@@ -319,7 +319,7 @@ impl FilesystemProjectStoreAdapter {
         let temp = stage_file(state_path, &content)?;
 
         temp.persist(state_path)
-            .map_err(|error| MakespecError::Io(error.error))?;
+            .map_err(|error| MakespecError::from(error.error))?;
 
         Ok(())
     }
@@ -519,7 +519,7 @@ impl ProjectStorePort for FilesystemProjectStoreAdapter {
                 if error.error.kind() == std::io::ErrorKind::AlreadyExists {
                     MakespecError::AlreadyExists(destination.clone())
                 } else {
-                    MakespecError::Io(error.error)
+                    error.error.into()
                 }
             })?;
 
@@ -553,7 +553,7 @@ impl ProjectStorePort for FilesystemProjectStoreAdapter {
 
             temp.persist(&path)
                 .map(|_| ())
-                .map_err(|error| MakespecError::Io(error.error))
+                .map_err(|error| MakespecError::from(error.error))
         })
     }
 }
@@ -697,7 +697,7 @@ mod tests {
         adapters::embedded,
         hexagon::{
             domain::document::{Document, DocumentSummary, Kind, Status},
-            error::Result,
+            domain::error::Result,
             ports::driver::{
                 change_document_status::ChangeDocumentStatusPort,
                 check_documents::CheckDocumentsPort, create_document::CreateDocumentPort,

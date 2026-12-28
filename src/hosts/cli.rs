@@ -8,7 +8,7 @@ use crate::{
     },
     hexagon::{
         domain::document::{DocumentSummary, today},
-        error::{MakespecError, Result},
+        domain::error::{MakespecError, Result},
         ports::driver::{
             change_document_status::ChangeDocumentStatusPort, check_documents::CheckDocumentsPort,
             create_document::CreateDocumentPort, initialize::InitializePort,

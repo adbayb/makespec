@@ -2,7 +2,7 @@ use chrono::NaiveDate;
 
 use crate::hexagon::{
     domain::document::{Document, Kind, NewDocument, Status, slugify, validate_document},
-    error::{MakespecError, Result},
+    domain::error::{MakespecError, Result},
     ports::{
         driven::project_store::{ProjectFile, ProjectStorePort, SeedIdentity},
         driver::initialize::InitializePort,

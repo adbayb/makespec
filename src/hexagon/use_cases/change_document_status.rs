@@ -1,6 +1,6 @@
 use crate::hexagon::{
     domain::document::{Document, Status, parse_id, update_metadata, validate_document},
-    error::{MakespecError, Result},
+    domain::error::{MakespecError, Result},
     ports::{
         driven::project_store::ProjectStorePort,
         driver::change_document_status::ChangeDocumentStatusPort,

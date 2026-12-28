@@ -1,6 +1,6 @@
 use crate::hexagon::{
     domain::document::{Document, Status},
-    error::Result,
+    domain::error::Result,
 };
 
 pub(crate) trait ChangeDocumentStatusPort {

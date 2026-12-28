@@ -4,7 +4,7 @@ use clap::{CommandFactory, Parser, Subcommand};
 
 use crate::hexagon::{
     domain::document::{Kind, MAX_DOCUMENT_BYTES, Status},
-    error::{MakespecError, Result},
+    domain::error::{MakespecError, Result},
 };
 
 #[derive(Parser)]
