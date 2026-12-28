@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.3](https://github.com/adbayb/makespec/compare/v0.4.2...v0.4.3) (2026-12-28)
+
+
+### Bug Fixes
+
+* align source with hexagonal architecture ([#23](https://github.com/adbayb/makespec/issues/23)) ([4ced40e](https://github.com/adbayb/makespec/commit/4ced40e65a3ae5318befcec983acefd4ed5944e4))
+
 ## [0.4.2](https://github.com/adbayb/makespec/compare/v0.4.1...v0.4.2) (2026-11-13)
 
 
