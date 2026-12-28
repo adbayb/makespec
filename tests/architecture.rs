@@ -71,15 +71,10 @@ fn domain_errors_do_not_import_infrastructure_types() {
 #[test]
 fn adapter_implementations_and_names_follow_hexagonal_conventions() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let filesystem = fs::read_to_string(
-        root.join("src/adapters/filesystem/filesystem_project_store_adapter.rs"),
-    )
-    .unwrap();
-    let embedded =
-        fs::read_to_string(root.join("src/adapters/embedded/embedded_skill_files_adapter.rs"))
-            .unwrap();
-    let terminal =
-        fs::read_to_string(root.join("src/adapters/cli/terminal_cli_adapter.rs")).unwrap();
+    let filesystem =
+        fs::read_to_string(root.join("src/adapters/filesystem/project_store.rs")).unwrap();
+    let embedded = fs::read_to_string(root.join("src/adapters/embedded/skill_files.rs")).unwrap();
+    let terminal = fs::read_to_string(root.join("src/adapters/cli/terminal.rs")).unwrap();
 
     assert!(filesystem.contains("impl ProjectStorePort for FilesystemProjectStoreAdapter"));
     assert!(filesystem.contains("pub(crate) struct FilesystemProjectStoreAdapter"));
@@ -96,9 +91,9 @@ fn structure_is_flattened_with_hexagon_adapters_and_host() {
         "src/hexagon/ports/driver/initialize.rs",
         "src/hexagon/ports/driven/project_store.rs",
         "src/hexagon/use_cases/initialize.rs",
-        "src/adapters/filesystem/filesystem_project_store_adapter.rs",
-        "src/adapters/embedded/embedded_skill_files_adapter.rs",
-        "src/adapters/cli/terminal_cli_adapter.rs",
+        "src/adapters/filesystem/project_store.rs",
+        "src/adapters/embedded/skill_files.rs",
+        "src/adapters/cli/terminal.rs",
         "src/hosts/cli.rs",
     ];
 

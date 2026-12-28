@@ -1,1 +1,1 @@
-pub mod filesystem_project_store_adapter;
+pub mod project_store;

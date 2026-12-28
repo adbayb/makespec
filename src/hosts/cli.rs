@@ -2,9 +2,9 @@ use std::env;
 
 use crate::{
     adapters::{
-        cli::terminal_cli_adapter::{CommandLine, TerminalCliAdapter},
-        embedded::embedded_skill_files_adapter::EmbeddedSkillFilesAdapter,
-        filesystem::filesystem_project_store_adapter::FilesystemProjectStoreAdapter,
+        cli::terminal::{CommandLine, TerminalCliAdapter},
+        embedded::skill_files::EmbeddedSkillFilesAdapter,
+        filesystem::project_store::FilesystemProjectStoreAdapter,
     },
     hexagon::{
         domain::document::{DocumentSummary, today},

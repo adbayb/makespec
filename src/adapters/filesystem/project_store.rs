@@ -694,7 +694,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        adapters::embedded::embedded_skill_files_adapter::EmbeddedSkillFilesAdapter,
+        adapters::embedded::skill_files::EmbeddedSkillFilesAdapter,
         hexagon::{
             domain::document::{Document, DocumentSummary, Kind, Status},
             domain::error::Result,
