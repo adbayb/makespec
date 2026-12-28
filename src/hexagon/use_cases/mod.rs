@@ -2,28 +2,22 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::NaiveDate;
 
-use super::{
-    document::{
-        Document, DocumentSummary, Kind, NewDocument, Status, parse_id, slugify, update_metadata,
-        validate_document, validate_document_structure,
+use crate::hexagon::{
+    domain::document::{
+        Document, DocumentSummary, Kind, NewDocument, Status, slugify, validate_document,
+        validate_document_structure,
     },
     error::{MakespecError, Result},
+    ports::driven::project_store::{ProjectFile, ProjectStorePort, SeedIdentity},
 };
 
 const SEED_DECISION_TITLE: &str = "Use Makespec to manage decisions and specifications";
 
-#[derive(Clone, Debug)]
-pub(crate) struct ProjectFile {
-    pub relative_path: String,
-    pub content: String,
-    pub seed: Option<SeedIdentity>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct SeedIdentity {
-    pub id: String,
-    pub title: String,
-}
+pub mod change_document_status;
+pub mod check_documents;
+pub mod create_document;
+pub mod initialize;
+pub mod list_documents;
 
 impl SeedIdentity {
     pub(crate) fn validate(&self, document: &Document, expected_path: &str) -> Result<()> {
@@ -51,18 +45,8 @@ impl SeedIdentity {
     }
 }
 
-pub(crate) trait ProjectStore {
-    fn initialize(&self, files: &[ProjectFile]) -> Result<()>;
-    fn existing_documents(&self) -> Result<Vec<Document>>;
-    fn documents(&self) -> Result<Vec<Document>>;
-    fn catalog(&self) -> Result<Vec<DocumentSummary>>;
-    fn document(&self, id: &str) -> Result<Document>;
-    fn create_proposal(&self, new_document: NewDocument) -> Result<Document>;
-    fn replace(&self, previous: &Document, replacement: &Document) -> Result<()>;
-}
-
 pub(crate) fn initialize(
-    store: &impl ProjectStore,
+    store: &(impl ProjectStorePort + ?Sized),
     date: &str,
     skill_files: &[(&str, &str)],
 ) -> Result<()> {
@@ -132,7 +116,7 @@ fn seed_identity(document: &Document) -> SeedIdentity {
 }
 
 pub(crate) fn create(
-    store: &impl ProjectStore,
+    store: &(impl ProjectStorePort + ?Sized),
     kind: Kind,
     title: String,
     body: String,
@@ -163,99 +147,11 @@ pub(crate) fn create(
     store.create_proposal(new_document)
 }
 
-pub(crate) fn list(store: &impl ProjectStore) -> Result<Vec<DocumentSummary>> {
+pub(crate) fn list(store: &(impl ProjectStorePort + ?Sized)) -> Result<Vec<DocumentSummary>> {
     store.catalog()
 }
 
-pub(crate) fn change_status(
-    store: &impl ProjectStore,
-    id: &str,
-    next_status: Status,
-    superseded_by: Option<&str>,
-) -> Result<Document> {
-    if next_status != Status::Superseded && superseded_by.is_some() {
-        return Err(MakespecError::Invalid(
-            "a replacement ID is only valid when setting status to `superseded`".into(),
-        ));
-    }
-
-    if next_status == Status::Superseded && superseded_by.is_none() {
-        return Err(MakespecError::Invalid(
-            "superseding a document requires a replacement ID".into(),
-        ));
-    }
-
-    let current = store.document(id)?;
-
-    if current.metadata.status == next_status {
-        if let Some(target) = superseded_by
-            && current.metadata.superseded_by.as_deref() != Some(target)
-        {
-            return Err(MakespecError::Invalid(format!(
-                "{id} is already superseded by a different document"
-            )));
-        }
-
-        return Ok(current);
-    }
-
-    if !current.metadata.status.can_transition_to(next_status) {
-        return Err(MakespecError::Invalid(format!(
-            "cannot change `{id}` from {} to {next_status}",
-            current.metadata.status
-        )));
-    }
-
-    let mut metadata = current.metadata.clone();
-    metadata.status = next_status;
-    metadata.superseded_by = None;
-
-    if next_status == Status::Superseded {
-        let target_id = superseded_by.expect("checked above");
-        let (target_kind, _) = parse_id(target_id)?;
-        let (current_kind, _) = current.metadata.validate()?;
-
-        if target_kind != current_kind.id_prefix() || target_id == id {
-            return Err(MakespecError::Invalid(format!(
-                "`{target_id}` must be a different {} document",
-                current_kind.as_str()
-            )));
-        }
-
-        let documents = store.catalog()?;
-        let target = documents
-            .iter()
-            .find(|document| document.metadata.id == target_id)
-            .ok_or_else(|| MakespecError::NotFound(target_id.to_string()))?;
-
-        if target.metadata.status != Status::Accepted {
-            return Err(MakespecError::Invalid(format!(
-                "replacement `{target_id}` must be accepted first"
-            )));
-        }
-
-        metadata.superseded_by = Some(target_id.to_string());
-    }
-
-    let replacement = update_metadata(&current, metadata)?;
-
-    if next_status == Status::Accepted {
-        let errors = validate_document(&replacement);
-
-        if !errors.is_empty() {
-            return Err(structure_error(
-                &format!("cannot set {id} to {next_status}"),
-                &errors,
-            ));
-        }
-    }
-
-    store.replace(&current, &replacement)?;
-
-    Ok(replacement)
-}
-
-pub(crate) fn check(store: &impl ProjectStore) -> Result<Vec<String>> {
+pub(crate) fn check(store: &(impl ProjectStorePort + ?Sized)) -> Result<Vec<String>> {
     let documents = store.documents()?;
     let mut errors = Vec::new();
     let mut by_id = BTreeMap::new();
@@ -578,11 +474,13 @@ Create proposals from the bundled template and run `makespec check` after edits.
         for (kind, body) in [
             (
                 Kind::Decision,
-                include_str!("../../.agents/skills/makespec/references/decision-template.md"),
+                include_str!("../../../.agents/skills/makespec/references/decision-template.md"),
             ),
             (
                 Kind::Specification,
-                include_str!("../../.agents/skills/makespec/references/specification-template.md"),
+                include_str!(
+                    "../../../.agents/skills/makespec/references/specification-template.md"
+                ),
             ),
         ] {
             let mut new_document = NewDocument {

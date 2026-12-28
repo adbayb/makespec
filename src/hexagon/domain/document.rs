@@ -8,7 +8,7 @@ use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 use serde_yaml_ng::Value;
 
-use super::error::{MakespecError, Result};
+use crate::hexagon::error::{MakespecError, Result};
 
 pub(crate) const MAX_DOCUMENT_BYTES: u64 = 2 * 1024 * 1024;
 

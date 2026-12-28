@@ -1,64 +1,43 @@
-use std::io::{self, IsTerminal, Read};
-
-use clap::{CommandFactory, Parser, Subcommand};
+use std::env;
 
 use crate::{
-    adapters::{embedded, filesystem::FilesystemStore},
-    core::{
-        document::{DocumentSummary, Kind, MAX_DOCUMENT_BYTES, Status, today},
+    adapters::{
+        cli::terminal::{CommandLine, parse, read_stdin_bounded},
+        embedded::makespec_files,
+        filesystem::filesystem_project_store::FilesystemProjectStoreAdapter,
+    },
+    hexagon::{
+        domain::document::{DocumentSummary, today},
         error::{MakespecError, Result},
-        service,
+        ports::driver::{
+            change_document_status::ChangeDocumentStatusPort, check_documents::CheckDocumentsPort,
+            create_document::CreateDocumentPort, initialize::InitializePort,
+            list_documents::ListDocumentsPort,
+        },
+        use_cases::{
+            change_document_status::ChangeDocumentStatus, check_documents::CheckDocuments,
+            create_document::CreateDocument, initialize::Initialize, list_documents::ListDocuments,
+        },
     },
     sanitize_terminal_text,
 };
 
-#[derive(Parser)]
-#[command(
-    name = "makespec",
-    version,
-    disable_version_flag = true,
-    disable_help_subcommand = true,
-    about = "Manage decisions and specifications in your repository"
-)]
-struct Cli {
-    #[arg(short = 'v', long, action = clap::ArgAction::Version)]
-    version: Option<bool>,
-    #[command(subcommand)]
-    command: Option<CommandLine>,
-}
-
-#[derive(Subcommand)]
-enum CommandLine {
-    Init,
-    New {
-        #[arg(value_name = "decision|specification")]
-        kind: Kind,
-        title: String,
-    },
-    List,
-    Status {
-        id: String,
-        status: Status,
-        replacement_id: Option<String>,
-    },
-    Check,
-}
-
 pub fn run() -> Result<()> {
-    let cli = Cli::parse();
-    let Some(command) = cli.command else {
-        Cli::command().print_help()?;
-        println!();
-
+    let Some(command) = parse()? else {
         return Ok(());
     };
 
-    let path = std::env::current_dir()?;
-    let store = FilesystemStore::new(&path)?;
+    let path = env::current_dir()?;
+    let store = FilesystemProjectStoreAdapter::new(&path)?;
+    let initialize = Initialize::new(&store);
+    let create_document = CreateDocument::new(&store);
+    let list_documents = ListDocuments::new(&store);
+    let change_document_status = ChangeDocumentStatus::new(&store);
+    let check_documents = CheckDocuments::new(&store);
 
     match command {
         CommandLine::Init => {
-            service::initialize(&store, &today(), embedded::SKILL_FILES)?;
+            initialize.initialize(&today(), makespec_files::SKILL_FILES)?;
 
             println!(
                 "Initialized Makespec in {}",
@@ -66,34 +45,26 @@ pub fn run() -> Result<()> {
             );
         }
         CommandLine::New { kind, title } => {
-            if io::stdin().is_terminal() {
-                return Err(MakespecError::Invalid(
-                    "new reads a Markdown body from stdin; pipe a Markdown body into the command"
-                        .into(),
-                ));
-            }
-
             let body = read_stdin_bounded()?;
-            let document = service::create(&store, kind, title, body, &today())?;
+            let document = create_document.create(kind, title, body, &today())?;
 
             println!("Created {} ({})", document.metadata.id, document.path);
         }
         CommandLine::List => {
-            let documents = service::list(&store)?;
-
-            print_document_list(&documents);
+            print_document_list(&list_documents.list()?);
         }
         CommandLine::Status {
             id,
             status,
             replacement_id,
         } => {
-            let document = service::change_status(&store, &id, status, replacement_id.as_deref())?;
+            let document =
+                change_document_status.change_status(&id, status, replacement_id.as_deref())?;
 
             println!("{} is {}", document.metadata.id, document.metadata.status);
         }
         CommandLine::Check => {
-            let errors = service::check(&store)?;
+            let errors = check_documents.check()?;
 
             if errors.is_empty() {
                 println!("Makespec documents are valid");
@@ -157,20 +128,4 @@ fn print_document_list(documents: &[DocumentSummary]) {
             println!("    Path: {}", sanitize_terminal_text(&document.path));
         }
     }
-}
-
-fn read_stdin_bounded() -> Result<String> {
-    let mut bytes = Vec::new();
-    io::stdin()
-        .take(MAX_DOCUMENT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-
-    if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
-        return Err(MakespecError::Invalid(format!(
-            "stdin body exceeds {MAX_DOCUMENT_BYTES} bytes"
-        )));
-    }
-
-    String::from_utf8(bytes)
-        .map_err(|_| MakespecError::Invalid("stdin body must be valid UTF-8".into()))
 }
