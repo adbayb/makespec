@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.4](https://github.com/adbayb/makespec/compare/v0.4.3...v0.4.4) (2027-01-02)
+
+
+### Bug Fixes
+
+* close architecture audit findings ([#25](https://github.com/adbayb/makespec/issues/25)) ([90cb0d5](https://github.com/adbayb/makespec/commit/90cb0d58dfed9bd21129e650a0cb190540f68ff3))
+
 ## [0.4.3](https://github.com/adbayb/makespec/compare/v0.4.2...v0.4.3) (2026-12-28)
 
 
