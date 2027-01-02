@@ -1,6 +1,11 @@
 use crate::hexagon::{
-    domain::document::{Document, Kind, NewDocument, Status, slugify, validate_document_structure},
-    domain::error::{MakespecError, Result},
+    domain::{
+        document::Kind,
+        document::Status,
+        document::{Document, NewDocument},
+        error::{MakespecError, Result},
+        validation::validate_document_structure,
+    },
     ports::{driven::project_store::ProjectStorePort, driver::create_document::CreateDocumentPort},
 };
 
@@ -22,14 +27,7 @@ impl CreateDocumentPort for CreateDocument<'_> {
             ));
         }
 
-        let slug = slugify(&title)?;
-        let new_document = NewDocument {
-            kind,
-            title,
-            slug,
-            date: date.to_string(),
-            body,
-        };
+        let new_document = NewDocument::new(kind, title, body, date)?;
         let validation_document = new_document.build(1, Status::Proposed)?;
         let errors = validate_document_structure(&validation_document);
 

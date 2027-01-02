@@ -9,12 +9,15 @@ use sha2::{Digest, Sha256};
 use tempfile::{Builder, NamedTempFile};
 
 use crate::hexagon::{
-    domain::document::{
-        Document, DocumentSummary, Kind, MAX_DOCUMENT_BYTES, NewDocument, Status, parse_document,
-        parse_id, parse_metadata_prefix,
+    domain::{
+        document::Kind,
+        document::Status,
+        document::next_number,
+        document::{Document, DocumentSummary, MAX_DOCUMENT_BYTES, NewDocument},
+        document::{parse_document, parse_metadata_prefix},
+        error::{MakespecError, Result},
     },
-    domain::error::{MakespecError, Result},
-    ports::driven::project_store::{ProjectFile, ProjectStorePort},
+    ports::driven::project_store::{Decision, ProjectFile, ProjectStorePort},
 };
 
 const MAX_STATE_BYTES: u64 = 1024;
@@ -32,10 +35,30 @@ struct Counters {
     specification: u32,
 }
 
+impl Counters {
+    fn of(&mut self, kind: Kind) -> &mut u32 {
+        match kind {
+            Kind::Decision => &mut self.decision,
+            Kind::Specification => &mut self.specification,
+        }
+    }
+}
+
+/// Names the path an input or output operation failed on.
+trait AtPath<T> {
+    fn at(self, path: &Path) -> Result<T>;
+}
+
+impl<T> AtPath<T> for std::io::Result<T> {
+    fn at(self, path: &Path) -> Result<T> {
+        self.map_err(|error| MakespecError::io(path.display(), error))
+    }
+}
+
 impl FilesystemProjectStoreAdapter {
     pub(crate) fn new(path: &Path) -> Result<Self> {
-        fs::create_dir_all(path)?;
-        let root = fs::canonicalize(path)?;
+        fs::create_dir_all(path).at(path)?;
+        let root = fs::canonicalize(path).at(path)?;
 
         if !root.is_dir() {
             return Err(MakespecError::Invalid(format!(
@@ -63,27 +86,28 @@ impl FilesystemProjectStoreAdapter {
             .truncate(false)
             .read(true)
             .write(true)
-            .open(&lock_path)?;
+            .open(&lock_path)
+            .at(&lock_path)?;
 
-        lock.lock()?;
+        lock.lock().at(&lock_path)?;
 
         let result = action(&state_path);
         let unlock_result = lock.unlock();
 
         match (result, unlock_result) {
             (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(error.into()),
+            (Ok(_), Err(error)) => Err(error).at(&lock_path),
             (Ok(value), Ok(())) => Ok(value),
         }
     }
 
     fn lock_paths(&self) -> Result<(PathBuf, PathBuf)> {
         let configured_base = cache_directory()?;
-        fs::create_dir_all(&configured_base)?;
-        let base = fs::canonicalize(configured_base)?;
+        fs::create_dir_all(&configured_base).at(&configured_base)?;
+        let base = fs::canonicalize(&configured_base).at(&configured_base)?;
         let app_directory = base.join("makespec");
-        fs::create_dir_all(&app_directory)?;
-        let app_metadata = fs::symlink_metadata(&app_directory)?;
+        fs::create_dir_all(&app_directory).at(&app_directory)?;
+        let app_metadata = fs::symlink_metadata(&app_directory).at(&app_directory)?;
 
         if app_metadata.file_type().is_symlink() || !app_metadata.is_dir() {
             return Err(MakespecError::Invalid(format!(
@@ -93,8 +117,8 @@ impl FilesystemProjectStoreAdapter {
         }
 
         let directory = app_directory.join("locks");
-        fs::create_dir_all(&directory)?;
-        let metadata = fs::symlink_metadata(&directory)?;
+        fs::create_dir_all(&directory).at(&directory)?;
+        let metadata = fs::symlink_metadata(&directory).at(&directory)?;
 
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err(MakespecError::Invalid(format!(
@@ -107,7 +131,7 @@ impl FilesystemProjectStoreAdapter {
         {
             use std::os::unix::fs::PermissionsExt;
 
-            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).at(&directory)?;
         }
 
         let identity = self
@@ -141,7 +165,7 @@ impl FilesystemProjectStoreAdapter {
 
         let mut paths = Vec::new();
 
-        for kind in [Kind::Decision, Kind::Specification] {
+        for kind in Kind::ALL {
             let directory = self.root.join("docs").join(kind.directory());
 
             match fs::symlink_metadata(&directory) {
@@ -159,15 +183,17 @@ impl FilesystemProjectStoreAdapter {
 
                     continue;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error).at(&directory),
             }
 
-            let mut entries = fs::read_dir(&directory)?.collect::<std::io::Result<Vec<_>>>()?;
+            let mut entries = fs::read_dir(&directory)
+                .and_then(Iterator::collect::<std::io::Result<Vec<_>>>)
+                .at(&directory)?;
             entries.sort_by_key(|entry| entry.file_name());
 
             for entry in entries {
                 let path = entry.path();
-                let file_type = entry.file_type()?;
+                let file_type = entry.file_type().at(&path)?;
 
                 if file_type.is_symlink() || !file_type.is_file() {
                     return Err(MakespecError::Invalid(format!(
@@ -205,23 +231,29 @@ impl FilesystemProjectStoreAdapter {
         Ok(relative.to_string_lossy().replace('\\', "/"))
     }
 
-    fn documents_in(&self, require_directories: bool) -> Result<Vec<Document>> {
-        let mut documents = Vec::new();
+    fn documents_in(&self, require_directories: bool) -> Result<Vec<Result<Document>>> {
+        let mut documents: Vec<_> = self
+            .document_paths(require_directories)?
+            .into_iter()
+            .map(|path| self.document_at(&path))
+            .collect();
 
-        for path in self.document_paths(require_directories)? {
-            let content = read_bounded(&path, MAX_DOCUMENT_BYTES)?;
-            let relative = self.relative_path(&path)?;
-
-            documents.push(parse_document(&content, relative)?);
-        }
-
+        // Unreadable records have no ID and stay first, in path order.
         documents.sort_by_key(|document| {
-            let (prefix, number) = parse_id(&document.metadata.id).unwrap_or(("", 0));
-
-            (prefix.to_string(), number)
+            document
+                .as_ref()
+                .ok()
+                .map(|document| document.metadata().id())
         });
 
         Ok(documents)
+    }
+
+    fn document_at(&self, path: &Path) -> Result<Document> {
+        let content = read_bounded(path, MAX_DOCUMENT_BYTES)?;
+        let relative = self.relative_path(path)?;
+
+        parse_document(&content, relative)
     }
 
     fn ensure_safe_parent(&self, relative: &str, create: bool) -> Result<PathBuf> {
@@ -255,10 +287,10 @@ impl FilesystemProjectStoreAdapter {
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
-                    fs::create_dir(&parent)?;
+                    fs::create_dir(&parent).at(&parent)?;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error).at(&parent),
             }
         }
 
@@ -319,7 +351,8 @@ impl FilesystemProjectStoreAdapter {
         let temp = stage_file(state_path, &content)?;
 
         temp.persist(state_path)
-            .map_err(|error| MakespecError::from(error.error))?;
+            .map_err(|error| error.error)
+            .at(state_path)?;
 
         Ok(())
     }
@@ -328,14 +361,10 @@ impl FilesystemProjectStoreAdapter {
         let mut counters = self.read_counters(state_path)?;
 
         for document in documents {
-            let (prefix, number) = parse_id(&document.metadata.id)?;
-            let counter = if prefix == "ADR" {
-                &mut counters.decision
-            } else {
-                &mut counters.specification
-            };
+            let id = document.metadata().id();
+            let counter = counters.of(id.kind());
 
-            *counter = (*counter).max(number);
+            *counter = (*counter).max(id.number());
         }
 
         self.write_counters(state_path, &counters)
@@ -348,7 +377,7 @@ impl ProjectStorePort for FilesystemProjectStoreAdapter {
             let mut seen = std::collections::BTreeSet::new();
             let mut pending = Vec::new();
 
-            for kind in [Kind::Decision, Kind::Specification] {
+            for kind in Kind::ALL {
                 self.ensure_safe_directory(&Path::new("docs").join(kind.directory()), false)?;
             }
 
@@ -391,13 +420,13 @@ impl ProjectStorePort for FilesystemProjectStoreAdapter {
                         )));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
+                    Err(error) => return Err(error).at(&destination),
                 }
 
                 pending.push(file);
             }
 
-            for kind in [Kind::Decision, Kind::Specification] {
+            for kind in Kind::ALL {
                 self.ensure_safe_directory(&Path::new("docs").join(kind.directory()), true)?;
             }
 
@@ -432,17 +461,17 @@ impl ProjectStorePort for FilesystemProjectStoreAdapter {
                 published.push((destination, expected.to_string()));
             }
 
-            let documents = self.documents_in(false)?;
+            let documents = self.existing_documents()?;
 
             self.raise_counters(state_path, &documents)
         })
     }
 
     fn existing_documents(&self) -> Result<Vec<Document>> {
-        self.documents_in(false)
+        self.documents_in(false)?.into_iter().collect()
     }
 
-    fn documents(&self) -> Result<Vec<Document>> {
+    fn documents(&self) -> Result<Vec<Result<Document>>> {
         self.documents_in(true)
     }
 
@@ -460,66 +489,36 @@ impl ProjectStorePort for FilesystemProjectStoreAdapter {
             });
         }
 
-        summaries.sort_by_key(|summary| {
-            let (prefix, number) = parse_id(&summary.metadata.id).unwrap_or(("", 0));
-
-            (prefix.to_string(), number)
-        });
+        summaries.sort_by_key(|summary| summary.metadata.id());
 
         Ok(summaries)
     }
 
-    fn document(&self, id: &str) -> Result<Document> {
-        let summary = self
-            .catalog()?
-            .into_iter()
-            .find(|summary| summary.metadata.id == id)
-            .ok_or_else(|| MakespecError::NotFound(id.to_string()))?;
-        let path = self.ensure_safe_parent(&summary.path, false)?;
-        let content = read_bounded(&path, MAX_DOCUMENT_BYTES)?;
-
-        parse_document(&content, summary.path)
-    }
-
     fn create_proposal(&self, new_document: NewDocument) -> Result<Document> {
         self.with_lock(|state_path| {
-            let documents = self.catalog()?;
-            let mut counters = self.read_counters(state_path)?;
-            let max_number = documents
+            let kind = new_document.kind();
+            let highest_visible = self
+                .catalog()?
                 .iter()
-                .filter_map(|document| {
-                    let (prefix, number) = parse_id(&document.metadata.id).ok()?;
-                    (prefix == new_document.kind.id_prefix()).then_some(number)
-                })
-                .max()
-                .unwrap_or(0);
-            let current = if new_document.kind == Kind::Decision {
-                &mut counters.decision
-            } else {
-                &mut counters.specification
-            };
+                .map(|document| document.metadata.id())
+                .filter(|id| id.kind() == kind)
+                .map(|id| id.number())
+                .max();
+            let mut counters = self.read_counters(state_path)?;
+            let number = next_number(highest_visible, *counters.of(kind))?;
 
-            *current = if max_number == 0 {
-                0
-            } else {
-                (*current).max(max_number)
-            };
-            let number = current.checked_add(1).ok_or_else(|| {
-                MakespecError::Invalid("document ID sequence is exhausted".into())
-            })?;
-
-            *current = number;
+            *counters.of(kind) = number;
             self.write_counters(state_path, &counters)?;
 
             let document = new_document.build(number, Status::Proposed)?;
-            let destination = self.ensure_safe_parent(&document.path, false)?;
-            let temp = stage_file(&destination, &document.raw)?;
+            let destination = self.ensure_safe_parent(document.path(), false)?;
+            let temp = stage_file(&destination, document.raw())?;
 
             temp.persist_noclobber(&destination).map_err(|error| {
                 if error.error.kind() == std::io::ErrorKind::AlreadyExists {
                     MakespecError::AlreadyExists(destination.clone())
                 } else {
-                    error.error.into()
+                    MakespecError::io(destination.display(), error.error)
                 }
             })?;
 
@@ -527,33 +526,27 @@ impl ProjectStorePort for FilesystemProjectStoreAdapter {
         })
     }
 
-    fn replace(&self, previous: &Document, replacement: &Document) -> Result<()> {
-        if previous.path != replacement.path
-            || previous.metadata.id != replacement.metadata.id
-            || previous.metadata.date != replacement.metadata.date
-        {
-            return Err(MakespecError::Invalid(
-                "document updates must preserve path, ID, and date".into(),
-            ));
-        }
-
+    fn update_document(&self, id: &str, decide: &Decision<'_>) -> Result<Document> {
         self.with_lock(|_| {
-            let path = self.ensure_safe_parent(&previous.path, false)?;
-            let current = read_bounded(&path, MAX_DOCUMENT_BYTES)?;
+            let catalog = self.catalog()?;
+            let summary = catalog
+                .iter()
+                .find(|summary| summary.metadata.id().to_string() == id)
+                .ok_or_else(|| MakespecError::NotFound(id.to_string()))?;
+            let path = self.ensure_safe_parent(&summary.path, false)?;
+            let current = self.document_at(&path)?;
+            let Some(updated) = decide(&current, &catalog)? else {
+                return Ok(current);
+            };
+            let temp = stage_file(&path, updated.raw())?;
 
-            if current != previous.raw {
+            if read_bounded(&path, MAX_DOCUMENT_BYTES)? != current.raw() {
                 return Err(MakespecError::ConcurrentModification(path));
             }
 
-            let temp = stage_file(&path, &replacement.raw)?;
+            temp.persist(&path).map_err(|error| error.error).at(&path)?;
 
-            if read_bounded(&path, MAX_DOCUMENT_BYTES)? != previous.raw {
-                return Err(MakespecError::ConcurrentModification(path));
-            }
-
-            temp.persist(&path)
-                .map(|_| ())
-                .map_err(|error| MakespecError::from(error.error))
+            Ok(updated)
         })
     }
 }
@@ -565,10 +558,11 @@ fn stage_file(destination: &Path, content: &str) -> Result<NamedTempFile> {
     let mut temp = Builder::new()
         .prefix(STAGING_PREFIX)
         .suffix(STAGING_SUFFIX)
-        .tempfile_in(parent)?;
+        .tempfile_in(parent)
+        .at(parent)?;
 
-    temp.write_all(content.as_bytes())?;
-    temp.as_file().sync_all()?;
+    temp.write_all(content.as_bytes()).at(destination)?;
+    temp.as_file().sync_all().at(destination)?;
 
     Ok(temp)
 }
@@ -576,19 +570,21 @@ fn stage_file(destination: &Path, content: &str) -> Result<NamedTempFile> {
 fn cache_directory() -> Result<PathBuf> {
     #[cfg(windows)]
     {
-        if let Some(path) = std::env::var_os("LOCALAPPDATA") {
-            return Ok(PathBuf::from(path));
+        if let Some(path) = absolute_directory("LOCALAPPDATA") {
+            return Ok(path);
         }
     }
 
-    if let Some(path) = std::env::var_os("XDG_CACHE_HOME") {
-        return Ok(PathBuf::from(path));
-    }
-
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| home.join(".cache"))
+    absolute_directory("XDG_CACHE_HOME")
+        .or_else(|| absolute_directory("HOME").map(|home| home.join(".cache")))
         .ok_or_else(|| MakespecError::Invalid("could not locate the user cache directory".into()))
+}
+
+/// Reads a directory variable, ignoring empty and relative values as the XDG specification asks.
+fn absolute_directory(variable: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
 }
 
 fn safe_relative_path(path: &str) -> Result<PathBuf> {
@@ -612,7 +608,7 @@ fn safe_relative_path(path: &str) -> Result<PathBuf> {
 }
 
 fn regular_file_metadata(path: &Path) -> Result<fs::Metadata> {
-    let metadata = fs::symlink_metadata(path)?;
+    let metadata = fs::symlink_metadata(path).at(path)?;
 
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(MakespecError::Invalid(format!(
@@ -634,9 +630,11 @@ fn read_bounded(path: &Path, limit: u64) -> Result<String> {
         )));
     }
 
-    let file = File::open(path)?;
+    let file = File::open(path).at(path)?;
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    Read::take(file, limit + 1).read_to_end(&mut bytes)?;
+    Read::take(file, limit + 1)
+        .read_to_end(&mut bytes)
+        .at(path)?;
 
     if bytes.len() as u64 > limit {
         return Err(MakespecError::Invalid(format!(
@@ -651,9 +649,9 @@ fn read_bounded(path: &Path, limit: u64) -> Result<String> {
 
 fn read_prefix(path: &Path, limit: u64) -> Result<String> {
     let metadata = regular_file_metadata(path)?;
-    let file = File::open(path)?;
+    let file = File::open(path).at(path)?;
     let mut bytes = Vec::with_capacity(metadata.len().min(limit) as usize);
-    Read::take(file, limit).read_to_end(&mut bytes)?;
+    Read::take(file, limit).read_to_end(&mut bytes).at(path)?;
     let delimiter = if bytes.starts_with(b"---\r\n") {
         b"\r\n---\r\n".as_slice()
     } else {
@@ -693,115 +691,70 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::{
-        adapters::embedded::embedded_skill_files::EmbeddedSkillFilesAdapter,
-        hexagon::{
-            domain::document::{Document, DocumentSummary, Kind, Status},
-            domain::error::Result,
-            ports::driver::{
-                change_document_status::ChangeDocumentStatusPort,
-                check_documents::CheckDocumentsPort, create_document::CreateDocumentPort,
-                initialize::InitializePort, list_documents::ListDocumentsPort,
-            },
-            use_cases::{
-                change_document_status::ChangeDocumentStatus, check_documents::CheckDocuments,
-                create_document::CreateDocument, initialize::Initialize,
-                list_documents::ListDocuments,
-            },
-        },
-    };
 
     const DECISION_BODY: &str = "## Context\n\nA focused decision is needed.\n\n## Decision\n\nUse the proposed approach.\n\n## Consequences\n\nThe choice is documented.";
     const SPECIFICATION_BODY: &str = "## Context\n\nBrowse local records.\n\n## Requirements and constraints\n\n### Requirements\n\n| ID | Priority | Requirement |\n| --- | --- | --- |\n| FR-001 | MUST | Browse record titles. |\n\n## Options\n\n| Criterion ID | List view | Card view |\n| --- | --- | --- |\n| FR-001 | | |";
-
-    fn initialize(store: &FilesystemProjectStoreAdapter, date: &str) -> Result<()> {
-        let skill_files = EmbeddedSkillFilesAdapter::new();
-        Initialize::new(store, &skill_files).initialize(date)
-    }
 
     fn create(
         store: &FilesystemProjectStoreAdapter,
         kind: Kind,
         title: String,
-        body: String,
-        date: &str,
+        body: &str,
     ) -> Result<Document> {
-        CreateDocument::new(store).create(kind, title, body, date)
-    }
-
-    fn list(store: &FilesystemProjectStoreAdapter) -> Result<Vec<DocumentSummary>> {
-        ListDocuments::new(store).list()
-    }
-
-    fn check(store: &FilesystemProjectStoreAdapter) -> Result<Vec<String>> {
-        CheckDocuments::new(store).check()
+        store.create_proposal(NewDocument::new(kind, title, body.into(), "2026-11-09")?)
     }
 
     fn initialized_store() -> (tempfile::TempDir, FilesystemProjectStoreAdapter) {
         let directory = tempfile::tempdir().unwrap();
         let store = FilesystemProjectStoreAdapter::new(directory.path()).unwrap();
-        initialize(&store, "2026-11-09").unwrap();
+        let seed = NewDocument::new(
+            Kind::Decision,
+            "Seed decision".into(),
+            DECISION_BODY.into(),
+            "2026-11-09",
+        )
+        .unwrap()
+        .build(1, Status::Accepted)
+        .unwrap();
+
+        store
+            .initialize(&[
+                ProjectFile {
+                    relative_path: seed.path().into(),
+                    content: seed.raw().into(),
+                    seed: None,
+                },
+                ProjectFile {
+                    relative_path: "docs/specifications/.gitkeep".into(),
+                    content: String::new(),
+                    seed: None,
+                },
+            ])
+            .unwrap();
 
         (directory, store)
     }
 
-    #[test]
-    fn initialization_creates_only_the_adoption_decision_and_is_idempotent() {
-        let (directory, store) = initialized_store();
-        let original = store.document("ADR-0001").unwrap().raw;
+    fn seed_content(directory: &Path) -> String {
+        fs::read_to_string(directory.join("docs/decisions/0001-seed-decision.md")).unwrap()
+    }
 
-        assert_eq!(
-            fs::read_dir(directory.path().join("docs/specifications"))
-                .unwrap()
-                .count(),
-            1
-        );
+    #[test]
+    fn initialization_keeps_identical_files_and_rejects_conflicting_ones() {
+        let (directory, store) = initialized_store();
+        let placeholder = |content: &str| ProjectFile {
+            relative_path: "docs/specifications/.gitkeep".into(),
+            content: content.into(),
+            seed: None,
+        };
+
+        assert!(store.initialize(&[placeholder("")]).is_ok());
+        assert!(store.initialize(&[placeholder("other")]).is_err());
         assert!(
             fs::read(directory.path().join("docs/specifications/.gitkeep"))
                 .unwrap()
                 .is_empty()
         );
-
-        initialize(&store, "2026-11-09").unwrap();
-
-        assert!(check(&store).unwrap().is_empty());
-        assert_eq!(list(&store).unwrap().len(), 1);
-        assert_eq!(store.document("ADR-0001").unwrap().raw, original);
-    }
-
-    #[test]
-    fn initialization_preserves_existing_specifications_and_their_sequence() {
-        let (directory, store) = initialized_store();
-        let body = SPECIFICATION_BODY;
-        let specification = create(
-            &store,
-            Kind::Specification,
-            "Project functionality".into(),
-            body.into(),
-            "2026-11-09",
-        )
-        .unwrap();
-
-        assert_eq!(specification.metadata.id, "RFC-0001");
-
-        let placeholder = directory.path().join("docs/specifications/.gitkeep");
-
-        fs::remove_file(&placeholder).unwrap();
-        initialize(&store, "2026-11-09").unwrap();
-
-        assert!(!placeholder.exists());
-        assert_eq!(store.document("RFC-0001").unwrap().raw, specification.raw);
-
-        let next = create(
-            &store,
-            Kind::Specification,
-            "More functionality".into(),
-            body.into(),
-            "2026-11-09",
-        )
-        .unwrap();
-
-        assert_eq!(next.metadata.id, "RFC-0002");
     }
 
     #[test]
@@ -826,12 +779,12 @@ mod tests {
                             store.as_ref(),
                             kind,
                             format!("Concurrent {kind} {index}"),
-                            body.to_string(),
-                            "2026-11-09",
+                            body,
                         )
                         .unwrap()
-                        .metadata
-                        .id
+                        .metadata()
+                        .id()
+                        .to_string()
                     })
                 })
                 .collect();
@@ -855,8 +808,7 @@ mod tests {
             &store,
             Kind::Specification,
             "Existing functionality".into(),
-            body.into(),
-            "2026-11-09",
+            body,
         )
         .unwrap();
 
@@ -868,16 +820,9 @@ mod tests {
             (Kind::Decision, DECISION_BODY, "ADR-0010"),
             (Kind::Specification, SPECIFICATION_BODY, "RFC-0013"),
         ] {
-            let created = create(
-                &store,
-                kind,
-                format!("New {kind}"),
-                body.into(),
-                "2026-11-09",
-            )
-            .unwrap();
+            let created = create(&store, kind, format!("New {kind}"), body).unwrap();
 
-            assert_eq!(created.metadata.id, expected);
+            assert_eq!(created.metadata().id().to_string(), expected);
         }
     }
 
@@ -888,32 +833,18 @@ mod tests {
             (Kind::Decision, DECISION_BODY, "ADR-0001"),
         ] {
             let (directory, store) = initialized_store();
-            create(
-                &store,
-                kind,
-                "Removed record".into(),
-                body.into(),
-                "2026-11-09",
-            )
-            .unwrap();
+            create(&store, kind, "Removed record".into(), body).unwrap();
 
             for document in store.catalog().unwrap() {
-                if document.metadata.id.starts_with(kind.id_prefix()) {
+                if document.metadata.id().kind() == kind {
                     fs::remove_file(directory.path().join(document.path)).unwrap();
                 }
             }
 
             let reopened = FilesystemProjectStoreAdapter::new(directory.path()).unwrap();
-            let replacement = create(
-                &reopened,
-                kind,
-                "First visible record".into(),
-                body.into(),
-                "2026-11-09",
-            )
-            .unwrap();
+            let replacement = create(&reopened, kind, "First visible record".into(), body).unwrap();
 
-            assert_eq!(replacement.metadata.id, expected);
+            assert_eq!(replacement.metadata().id().to_string(), expected);
         }
     }
 
@@ -921,24 +852,12 @@ mod tests {
     fn creation_conflicts_preserve_existing_files_and_reserved_ids() {
         let (directory, store) = initialized_store();
         let destination = directory.path().join("docs/decisions/0002-collision.md");
-        let existing = store.document("ADR-0001").unwrap().raw;
+        let existing = seed_content(directory.path());
 
         fs::write(&destination, &existing).unwrap();
 
-        assert!(
-            check(&store)
-                .unwrap()
-                .iter()
-                .any(|error| error.contains("duplicate"))
-        );
         assert!(matches!(
-            create(
-                &store,
-                Kind::Decision,
-                "Collision".into(),
-                DECISION_BODY.into(),
-                "2026-11-09"
-            ),
+            create(&store, Kind::Decision, "Collision".into(), DECISION_BODY,),
             Err(MakespecError::AlreadyExists(_))
         ));
         assert_eq!(fs::read_to_string(&destination).unwrap(), existing);
@@ -953,47 +872,11 @@ mod tests {
             &store,
             Kind::Decision,
             "After collision".into(),
-            DECISION_BODY.into(),
-            "2026-11-09",
+            DECISION_BODY,
         )
         .unwrap();
 
-        assert_eq!(created.metadata.id, "ADR-0003");
-    }
-
-    #[test]
-    fn superseding_requires_an_accepted_same_kind_replacement() {
-        let (_directory, store) = initialized_store();
-        let replacement = create(
-            &store,
-            Kind::Decision,
-            "A replacement decision".into(),
-            DECISION_BODY.into(),
-            "2026-11-09",
-        )
-        .unwrap();
-
-        let change_status = ChangeDocumentStatus::new(&store);
-        change_status
-            .change_status(&replacement.metadata.id, Status::Proposed, None)
-            .unwrap();
-        change_status
-            .change_status(&replacement.metadata.id, Status::Accepted, None)
-            .unwrap();
-
-        let superseded = change_status
-            .change_status(
-                "ADR-0001",
-                Status::Superseded,
-                Some(&replacement.metadata.id),
-            )
-            .unwrap();
-
-        assert_eq!(
-            superseded.metadata.superseded_by.as_deref(),
-            Some(replacement.metadata.id.as_str())
-        );
-        assert!(check(&store).unwrap().is_empty());
+        assert_eq!(created.metadata().id().to_string(), "ADR-0003");
     }
 
     #[test]
@@ -1009,8 +892,8 @@ mod tests {
 
         fs::write(path, content).unwrap();
 
-        assert_eq!(list(&store).unwrap().len(), 2);
-        assert!(store.document("ADR-0002").is_err());
+        assert_eq!(store.catalog().unwrap().len(), 2);
+        assert!(store.documents().unwrap().iter().any(Result::is_err));
     }
 
     #[test]

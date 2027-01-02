@@ -117,7 +117,7 @@ Keep one Cargo binary and the existing hexagonal boundaries:
 
 - `src/hexagon/` owns document rules, use cases, and driver/driven ports.
 - `src/adapters/` implements filesystem access and embedded assets.
-- `src/hosts/cli.rs` parses terminal input, composes the driven adapters and use cases, and dispatches commands.
+- `src/hosts/cli/mod.rs` parses terminal input, composes the driven adapters and use cases, and dispatches commands.
 
 Pass the operation date into use cases. Keep filesystem and terminal effects outside document rules; test pure rules without I/O and storage workflows with temporary directories. Add no public library, provider interface, generic repository framework, or speculative abstraction.
 

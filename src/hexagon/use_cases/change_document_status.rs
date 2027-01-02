@@ -1,6 +1,7 @@
 use crate::hexagon::{
-    domain::document::{Document, Status, parse_id, update_metadata, validate_document},
-    domain::error::{MakespecError, Result},
+    domain::{
+        document::Document, document::StatusChange, document::apply_status_change, error::Result,
+    },
     ports::{
         driven::project_store::ProjectStorePort,
         driver::change_document_status::ChangeDocumentStatusPort,
@@ -18,91 +19,49 @@ impl<'a> ChangeDocumentStatus<'a> {
 }
 
 impl ChangeDocumentStatusPort for ChangeDocumentStatus<'_> {
-    fn change_status(
-        &self,
-        id: &str,
-        status: Status,
-        superseded_by: Option<&str>,
-    ) -> Result<Document> {
-        if status != Status::Superseded && superseded_by.is_some() {
-            return Err(MakespecError::Invalid(
-                "a replacement ID is only valid when setting status to `superseded`".into(),
-            ));
-        }
+    fn change_status(&self, id: &str, change: StatusChange) -> Result<Document> {
+        self.store.update_document(id, &|current, catalog| {
+            apply_status_change(current, change, catalog)
+        })
+    }
+}
 
-        if status == Status::Superseded && superseded_by.is_none() {
-            return Err(MakespecError::Invalid(
-                "superseding a document requires a replacement ID".into(),
-            ));
-        }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hexagon::use_cases::tests::{StoreDouble, decision};
 
-        let current = self.store.document(id)?;
+    #[test]
+    fn superseding_requires_an_accepted_replacement() {
+        let store = StoreDouble::new(vec![decision(1, "accepted"), decision(2, "proposed")]);
+        let change_status = ChangeDocumentStatus::new(&store);
+        let superseded = StatusChange::Superseded("ADR-0002".parse().unwrap());
 
-        if current.metadata.status == status {
-            if let Some(target) = superseded_by
-                && current.metadata.superseded_by.as_deref() != Some(target)
-            {
-                return Err(MakespecError::Invalid(format!(
-                    "{id} is already superseded by a different document"
-                )));
-            }
+        let premature = change_status.change_status("ADR-0001", superseded);
 
-            return Ok(current);
-        }
+        assert!(
+            premature
+                .unwrap_err()
+                .to_string()
+                .contains("must be accepted first")
+        );
 
-        if !current.metadata.status.can_transition_to(status) {
-            return Err(MakespecError::Invalid(format!(
-                "cannot change `{id}` from {} to {status}",
-                current.metadata.status
-            )));
-        }
+        change_status
+            .change_status("ADR-0002", StatusChange::Accepted)
+            .unwrap();
+        let updated = change_status.change_status("ADR-0001", superseded).unwrap();
 
-        let mut metadata = current.metadata.clone();
-        metadata.status = status;
-        metadata.superseded_by = None;
+        assert_eq!(updated.metadata().superseded_by(), superseded.replacement());
+    }
 
-        if status == Status::Superseded {
-            let target_id = superseded_by.expect("checked above");
-            let (target_kind, _) = parse_id(target_id)?;
-            let (current_kind, _) = current.metadata.validate()?;
+    #[test]
+    fn requesting_the_current_status_writes_nothing() {
+        let store = StoreDouble::new(vec![decision(1, "accepted")]);
 
-            if target_kind != current_kind.id_prefix() || target_id == id {
-                return Err(MakespecError::Invalid(format!(
-                    "`{target_id}` must be a different {} document",
-                    current_kind.as_str()
-                )));
-            }
+        ChangeDocumentStatus::new(&store)
+            .change_status("ADR-0001", StatusChange::Accepted)
+            .unwrap();
 
-            let documents = self.store.catalog()?;
-            let target = documents
-                .iter()
-                .find(|document| document.metadata.id == target_id)
-                .ok_or_else(|| MakespecError::NotFound(target_id.to_string()))?;
-
-            if target.metadata.status != Status::Accepted {
-                return Err(MakespecError::Invalid(format!(
-                    "replacement `{target_id}` must be accepted first"
-                )));
-            }
-
-            metadata.superseded_by = Some(target_id.to_string());
-        }
-
-        let replacement = update_metadata(&current, metadata)?;
-
-        if status == Status::Accepted {
-            let errors = validate_document(&replacement);
-
-            if !errors.is_empty() {
-                return Err(MakespecError::Invalid(format!(
-                    "cannot set {id} to {status}: {}",
-                    errors.join("; ")
-                )));
-            }
-        }
-
-        self.store.replace(&current, &replacement)?;
-
-        Ok(replacement)
+        assert_eq!(store.writes(), 0);
     }
 }

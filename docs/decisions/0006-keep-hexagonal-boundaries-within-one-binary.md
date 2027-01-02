@@ -17,7 +17,9 @@ Keep lightweight hexagonal boundaries within the single Cargo binary:
 
 - src/hexagon/ owns document rules, use cases, and driver/driven ports.
 - src/adapters/ implements filesystem access and embedded assets.
-- src/hosts/cli.rs parses terminal input, composes the driven adapters and use cases, and dispatches commands.
+- src/hosts/cli/mod.rs parses terminal input, composes the driven adapters and use cases, and dispatches commands.
+
+Let the hexagon depend on chrono, deunicode, pulldown-cmark, serde, serde_yaml_ng, and thiserror, because Markdown records with YAML front matter are the product and these crates only parse, format, transliterate, and describe errors. Keep clocks, environment, filesystem, process, and network access out of it. The architecture test enforces this list.
 
 Pass the operation date into use cases. Keep direct filesystem access in adapters and direct terminal access in the CLI host. Add no public library, provider interface, generic repository framework, or speculative abstraction.
 

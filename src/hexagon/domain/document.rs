@@ -1,16 +1,13 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    ops::Range,
-};
+use std::collections::BTreeMap;
 
-use chrono::{Local, NaiveDate};
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use serde::{Deserialize, Serialize};
+use chrono::NaiveDate;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_yaml_ng::Value;
 
-use crate::hexagon::domain::error::{MakespecError, Result};
-
-pub(crate) const MAX_DOCUMENT_BYTES: u64 = 2 * 1024 * 1024;
+use crate::hexagon::domain::{
+    error::{MakespecError, Result},
+    validation::validate_document,
+};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Kind {
@@ -19,6 +16,8 @@ pub enum Kind {
 }
 
 impl Kind {
+    pub const ALL: [Self; 2] = [Self::Decision, Self::Specification];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Decision => "decision",
@@ -45,13 +44,14 @@ impl std::str::FromStr for Kind {
     type Err = MakespecError;
 
     fn from_str(value: &str) -> Result<Self> {
-        match value.to_ascii_lowercase().as_str() {
-            "decision" => Ok(Self::Decision),
-            "specification" => Ok(Self::Specification),
-            _ => Err(MakespecError::Invalid(format!(
-                "unknown document kind `{value}`; expected `decision` or `specification`"
-            ))),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.as_str().eq_ignore_ascii_case(value))
+            .ok_or_else(|| {
+                MakespecError::Invalid(format!(
+                    "unknown document kind `{value}`; expected `decision` or `specification`"
+                ))
+            })
     }
 }
 
@@ -121,24 +121,276 @@ impl std::fmt::Display for Status {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+/// A requested lifecycle change. Only supersession carries a replacement, so no other
+/// combination can be expressed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StatusChange {
+    Proposed,
+    Accepted,
+    Rejected,
+    Deprecated,
+    Superseded(DocumentId),
+}
+
+impl StatusChange {
+    /// Builds a change from a status and the optional replacement ID a driver received.
+    pub fn new(status: Status, replacement: Option<&str>) -> Result<Self> {
+        match (status, replacement) {
+            (Status::Superseded, Some(target)) => Ok(Self::Superseded(target.parse()?)),
+            (Status::Superseded, None) => Err(MakespecError::Invalid(
+                "superseding a document requires a replacement ID".into(),
+            )),
+            (_, Some(_)) => Err(MakespecError::Invalid(
+                "a replacement ID is only valid when setting status to `superseded`".into(),
+            )),
+            (Status::Proposed, None) => Ok(Self::Proposed),
+            (Status::Accepted, None) => Ok(Self::Accepted),
+            (Status::Rejected, None) => Ok(Self::Rejected),
+            (Status::Deprecated, None) => Ok(Self::Deprecated),
+        }
+    }
+
+    pub fn status(self) -> Status {
+        match self {
+            Self::Proposed => Status::Proposed,
+            Self::Accepted => Status::Accepted,
+            Self::Rejected => Status::Rejected,
+            Self::Deprecated => Status::Deprecated,
+            Self::Superseded(_) => Status::Superseded,
+        }
+    }
+
+    pub fn replacement(self) -> Option<DocumentId> {
+        match self {
+            Self::Superseded(target) => Some(target),
+            _ => None,
+        }
+    }
+}
+
+/// A canonical document identifier such as `ADR-0001`, ordered by kind and then by number.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct DocumentId {
+    kind: Kind,
+    number: u32,
+}
+
+impl DocumentId {
+    /// Fails when `number` is zero.
+    pub fn new(kind: Kind, number: u32) -> Result<Self> {
+        if number == 0 {
+            return Err(MakespecError::Invalid(
+                "document sequence numbers start at 0001".into(),
+            ));
+        }
+
+        Ok(Self { kind, number })
+    }
+
+    pub fn kind(self) -> Kind {
+        self.kind
+    }
+
+    pub fn number(self) -> u32 {
+        self.number
+    }
+}
+
+impl std::str::FromStr for DocumentId {
+    type Err = MakespecError;
+
+    fn from_str(id: &str) -> Result<Self> {
+        let malformed = || {
+            MakespecError::Invalid(format!(
+                "invalid document ID `{id}`; expected ADR-0001 or RFC-0001"
+            ))
+        };
+        let (prefix, number_text) = id.split_once('-').ok_or_else(malformed)?;
+        let kind = Kind::ALL
+            .into_iter()
+            .find(|kind| kind.id_prefix() == prefix)
+            .ok_or_else(malformed)?;
+
+        if number_text.len() < 4 || !number_text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(malformed());
+        }
+
+        let number = number_text
+            .parse::<u32>()
+            .map_err(|_| MakespecError::Invalid(format!("document ID `{id}` is out of range")))?;
+
+        if number == 0 || format!("{number:04}") != number_text {
+            return Err(MakespecError::Invalid(format!(
+                "invalid document ID `{id}`; sequence numbers start at 0001 and use the shortest four-digit form"
+            )));
+        }
+
+        Ok(Self { kind, number })
+    }
+}
+
+impl std::fmt::Display for DocumentId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}-{:04}", self.kind.id_prefix(), self.number)
+    }
+}
+
+impl Serialize for DocumentId {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// Largest complete document, front matter included.
+pub const MAX_DOCUMENT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Front matter that has passed validation. Build it with `Metadata::try_from`.
+#[derive(Clone, Debug, Serialize)]
 pub struct Metadata {
+    id: DocumentId,
+    title: String,
+    date: String,
+    status: Status,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    superseded_by: Option<DocumentId>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, Value>,
+}
+
+/// Front matter as written in a file, before validation.
+#[derive(Deserialize)]
+pub struct RawMetadata {
     pub id: String,
     pub title: String,
     pub date: String,
     pub status: Status,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub superseded_by: Option<String>,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, Value>,
 }
 
+impl TryFrom<RawMetadata> for Metadata {
+    type Error = MakespecError;
+
+    fn try_from(raw: RawMetadata) -> Result<Self> {
+        let id: DocumentId = raw.id.parse()?;
+
+        NaiveDate::parse_from_str(&raw.date, "%Y-%m-%d").map_err(|_| {
+            MakespecError::Invalid(format!(
+                "invalid document date `{}`; expected YYYY-MM-DD",
+                raw.date
+            ))
+        })?;
+
+        if raw.title.trim().is_empty() {
+            return Err(MakespecError::Invalid("title must not be empty".into()));
+        }
+
+        let superseded_by = match (raw.status, raw.superseded_by) {
+            (Status::Superseded, Some(target)) => Some(replacement_for(id, target.parse()?)?),
+            (Status::Superseded, None) => {
+                return Err(MakespecError::Invalid(
+                    "superseded documents must name `superseded_by`".into(),
+                ));
+            }
+            (_, Some(_)) => {
+                return Err(MakespecError::Invalid(
+                    "`superseded_by` is only valid for superseded documents".into(),
+                ));
+            }
+            (_, None) => None,
+        };
+
+        Ok(Self {
+            id,
+            title: raw.title,
+            date: raw.date,
+            status: raw.status,
+            superseded_by,
+            extra: raw.extra,
+        })
+    }
+}
+
+impl Metadata {
+    pub fn id(&self) -> DocumentId {
+        self.id
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn date(&self) -> &str {
+        &self.date
+    }
+
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
+    pub fn superseded_by(&self) -> Option<DocumentId> {
+        self.superseded_by
+    }
+
+    /// Returns the metadata after an allowed lifecycle change, keeping every other field.
+    pub fn changed(&self, change: StatusChange) -> Result<Self> {
+        let status = change.status();
+
+        if !self.status.can_transition_to(status) {
+            return Err(MakespecError::Invalid(format!(
+                "cannot change `{}` from {} to {status}",
+                self.id, self.status
+            )));
+        }
+
+        let superseded_by = change
+            .replacement()
+            .map(|target| replacement_for(self.id, target))
+            .transpose()?;
+
+        Ok(Self {
+            status,
+            superseded_by,
+            ..self.clone()
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
-    pub metadata: Metadata,
-    pub body: String,
-    pub path: String,
-    pub raw: String,
+    metadata: Metadata,
+    body: String,
+    path: String,
+    raw: String,
+}
+
+impl Document {
+    fn new(metadata: Metadata, body: String, path: String, raw: String) -> Self {
+        Self {
+            metadata,
+            body,
+            path,
+            raw,
+        }
+    }
+
+    pub fn metadata(&self) -> &Metadata {
+        &self.metadata
+    }
+
+    pub fn body(&self) -> &str {
+        &self.body
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn raw(&self) -> &str {
+        &self.raw
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -147,25 +399,46 @@ pub struct DocumentSummary {
     pub path: String,
 }
 
+/// A document waiting for its sequence number.
 #[derive(Clone, Debug)]
 pub struct NewDocument {
-    pub kind: Kind,
-    pub title: String,
-    pub slug: String,
-    pub date: String,
-    pub body: String,
+    kind: Kind,
+    title: String,
+    slug: String,
+    date: String,
+    body: String,
 }
 
 impl NewDocument {
+    /// Derives the filename slug from `title`, failing when the title cannot produce one. The date
+    /// is validated later, by `build`.
+    pub fn new(kind: Kind, title: String, body: String, date: &str) -> Result<Self> {
+        let slug = slugify(&title)?;
+
+        Ok(Self {
+            kind,
+            title,
+            slug,
+            date: date.to_string(),
+            body,
+        })
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// Renders the complete document under `number`. Fails when the metadata is invalid or the
+    /// result exceeds `MAX_DOCUMENT_BYTES`.
     pub fn build(&self, number: u32, status: Status) -> Result<Document> {
-        let metadata = Metadata {
-            id: format!("{}-{number:04}", self.kind.id_prefix()),
+        let metadata = Metadata::try_from(RawMetadata {
+            id: DocumentId::new(self.kind, number)?.to_string(),
             title: self.title.clone(),
             date: self.date.clone(),
             status,
             superseded_by: None,
             extra: BTreeMap::new(),
-        };
+        })?;
         let path = format!(
             "docs/{}/{number:04}-{}.md",
             self.kind.directory(),
@@ -183,64 +456,215 @@ impl NewDocument {
     }
 }
 
-impl Metadata {
-    pub fn validate(&self) -> Result<(Kind, u32)> {
-        let (prefix, number) = parse_id(&self.id)?;
-        let kind = match prefix {
-            "ADR" => Kind::Decision,
-            "RFC" => Kind::Specification,
-            _ => unreachable!("parse_id validates document prefixes"),
-        };
+fn replacement_for(id: DocumentId, target: DocumentId) -> Result<DocumentId> {
+    if target == id || target.kind() != id.kind() {
+        return Err(MakespecError::Invalid(format!(
+            "supersession target `{target}` must be a different {} document",
+            id.kind()
+        )));
+    }
 
-        NaiveDate::parse_from_str(&self.date, "%Y-%m-%d").map_err(|_| {
+    Ok(target)
+}
+
+/// Decides what a status change writes: the updated document, or nothing when the document
+/// already has the requested state. `catalog` must describe the project at the time of writing.
+pub fn apply_status_change(
+    current: &Document,
+    change: StatusChange,
+    catalog: &[DocumentSummary],
+) -> Result<Option<Document>> {
+    let id = current.metadata().id();
+    let status = change.status();
+
+    if current.metadata().status() == status {
+        if current.metadata().superseded_by() != change.replacement() {
+            return Err(MakespecError::Invalid(format!(
+                "{id} is already superseded by a different document"
+            )));
+        }
+
+        return Ok(None);
+    }
+
+    let metadata = current.metadata().changed(change)?;
+
+    if let Some(target_id) = change.replacement() {
+        let target = catalog
+            .iter()
+            .find(|document| document.metadata.id() == target_id)
+            .ok_or_else(|| MakespecError::NotFound(target_id.to_string()))?;
+
+        if target.metadata.status() != Status::Accepted {
+            return Err(MakespecError::Invalid(format!(
+                "replacement `{target_id}` must be accepted first"
+            )));
+        }
+    }
+
+    let updated = update_metadata(current, &metadata)?;
+
+    if status == Status::Accepted {
+        let errors = validate_document(&updated);
+
+        if !errors.is_empty() {
+            return Err(MakespecError::Invalid(format!(
+                "cannot set {id} to {status}: {}",
+                errors.join("; ")
+            )));
+        }
+    }
+
+    Ok(Some(updated))
+}
+
+/// Parses and validates the front matter, keeping `content` unchanged as the raw document.
+/// Body structure is not checked.
+pub fn parse_document(content: &str, path: String) -> Result<Document> {
+    let normalized = content.replace("\r\n", "\n");
+    let (yaml, body) = split_front_matter(&normalized, &path)?;
+    let metadata = parse_metadata(yaml, &path)?;
+
+    Ok(Document::new(
+        metadata,
+        body.to_string(),
+        path,
+        content.to_string(),
+    ))
+}
+
+/// Like `parse_document` for a document read only up to its closing front matter delimiter.
+pub fn parse_metadata_prefix(content: &str, path: &str) -> Result<Metadata> {
+    let normalized = content.replace("\r\n", "\n");
+    let (yaml, _) = split_front_matter(&normalized, path)?;
+
+    parse_metadata(yaml, path)
+}
+
+/// Rewrites only the front matter, preserving the line endings and body bytes of the document.
+fn update_metadata(document: &Document, metadata: &Metadata) -> Result<Document> {
+    let newline = if document.raw().starts_with("---\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    let opening = format!("---{newline}");
+    let closing = format!("{newline}---{newline}");
+    let (_, body) = document
+        .raw()
+        .strip_prefix(&opening)
+        .and_then(|rest| rest.split_once(&closing))
+        .ok_or_else(|| {
             MakespecError::Invalid(format!(
-                "invalid document date `{}`; expected YYYY-MM-DD",
-                self.date
+                "{}: missing YAML front matter delimiter",
+                document.path()
             ))
         })?;
 
-        if self.title.trim().is_empty() {
-            return Err(MakespecError::Invalid("title must not be empty".into()));
+    let yaml = serialize_metadata(metadata)?;
+    let yaml = if newline == "\r\n" {
+        yaml.replace('\n', "\r\n")
+    } else {
+        yaml
+    };
+    let raw = format!("{opening}{yaml}---{newline}{body}");
+
+    parse_document(&raw, document.path().to_string())
+}
+
+fn render_document(metadata: &Metadata, body: &str) -> Result<String> {
+    let yaml = serialize_metadata(metadata)?;
+
+    Ok(format!(
+        "---\n{yaml}---\n\n# {}: {}\n\n{}",
+        metadata.id(),
+        escape_markdown_text(metadata.title()),
+        body.trim()
+    ))
+}
+
+fn serialize_metadata(metadata: &Metadata) -> Result<String> {
+    serde_yaml_ng::to_string(metadata)
+        .map_err(|error| MakespecError::Invalid(format!("invalid YAML front matter: {error}")))
+}
+
+fn escape_markdown_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+
+    for character in text.chars() {
+        if matches!(
+            character,
+            '\\' | '`'
+                | '*'
+                | '_'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '#'
+                | '+'
+                | '-'
+                | '.'
+                | '!'
+                | '|'
+        ) {
+            escaped.push('\\');
         }
 
-        match (self.status, self.superseded_by.as_deref()) {
-            (Status::Superseded, Some(target)) => {
-                let (target_kind, _) = parse_id(target)?;
-
-                if target == self.id || target_kind != kind.id_prefix() {
-                    return Err(MakespecError::Invalid(format!(
-                        "supersession target `{target}` must be a different {kind} document"
-                    )));
-                }
-            }
-            (Status::Superseded, None) => {
-                return Err(MakespecError::Invalid(
-                    "superseded documents must name `superseded_by`".into(),
-                ));
-            }
-            (_, Some(_)) => {
-                return Err(MakespecError::Invalid(
-                    "`superseded_by` is only valid for superseded documents".into(),
-                ));
-            }
-            (_, None) => {}
-        }
-
-        Ok((kind, number))
+        escaped.push(character);
     }
+
+    escaped
 }
 
-pub fn today() -> String {
-    Local::now().date_naive().to_string()
+fn split_front_matter<'a>(content: &'a str, path: &str) -> Result<(&'a str, &'a str)> {
+    let rest = content.strip_prefix("---\n").ok_or_else(|| {
+        MakespecError::Invalid(format!(
+            "{path}: missing YAML front matter opening delimiter"
+        ))
+    })?;
+
+    rest.split_once("\n---\n").ok_or_else(|| {
+        MakespecError::Invalid(format!(
+            "{path}: missing YAML front matter closing delimiter"
+        ))
+    })
 }
 
+fn parse_metadata(yaml: &str, path: &str) -> Result<Metadata> {
+    let with_path =
+        |error: &dyn std::fmt::Display| MakespecError::Invalid(format!("{path}: {error}"));
+    let raw: RawMetadata = serde_yaml_ng::from_str(yaml).map_err(|error| with_path(&error))?;
+
+    if let Some(field) = ["kind", "slug", "schema_version"]
+        .into_iter()
+        .find(|field| raw.extra.contains_key(*field))
+    {
+        return Err(MakespecError::Invalid(format!(
+            "{path}: unsupported front matter field `{field}`"
+        )));
+    }
+
+    Metadata::try_from(raw).map_err(|error| with_path(&error))
+}
+
+/// Longest accepted title, which keeps the derived filename within common filesystem limits.
+const MAX_TITLE_BYTES: usize = 200;
+
+/// Returns the ASCII kebab-case form of a title, transliterating other scripts. Rejects empty or
+/// overlong titles, control characters, and path separators.
 pub fn slugify(title: &str) -> Result<String> {
     let title = title.trim();
 
-    if title.is_empty() || title.len() > 200 {
-        return Err(MakespecError::Invalid(
-            "title must contain 1 to 200 bytes".into(),
-        ));
+    if title.is_empty() || title.len() > MAX_TITLE_BYTES {
+        return Err(MakespecError::Invalid(format!(
+            "title must contain 1 to {MAX_TITLE_BYTES} bytes"
+        )));
     }
 
     if title
@@ -279,785 +703,65 @@ pub fn slugify(title: &str) -> Result<String> {
     Ok(slug)
 }
 
-pub fn parse_id(id: &str) -> Result<(&str, u32)> {
-    let (prefix, number_text) = id.split_once('-').ok_or_else(|| {
-        MakespecError::Invalid(format!(
-            "invalid document ID `{id}`; expected ADR-0001 or RFC-0001"
-        ))
-    })?;
-
-    if !matches!(prefix, "ADR" | "RFC")
-        || number_text.len() < 4
-        || !number_text.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Err(MakespecError::Invalid(format!(
-            "invalid document ID `{id}`; expected ADR-0001 or RFC-0001"
-        )));
-    }
-
-    let number = number_text
-        .parse::<u32>()
-        .map_err(|_| MakespecError::Invalid(format!("document ID `{id}` is out of range")))?;
-
-    if number == 0 || format!("{number:04}") != number_text {
-        return Err(MakespecError::Invalid(format!(
-            "invalid document ID `{id}`; sequence numbers start at 0001 and use the shortest four-digit form"
-        )));
-    }
-
-    Ok((prefix, number))
-}
-
-pub fn render_document(metadata: &Metadata, body: &str) -> Result<String> {
-    let yaml = serde_yaml_ng::to_string(metadata)
-        .map_err(|error| MakespecError::Invalid(format!("invalid YAML front matter: {error}")))?;
-
-    Ok(format!(
-        "---\n{yaml}---\n\n# {}: {}\n\n{}",
-        metadata.id,
-        escape_markdown_text(&metadata.title),
-        body.trim()
-    ))
-}
-
-fn escape_markdown_text(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-
-    for character in text.chars() {
-        if matches!(
-            character,
-            '\\' | '`'
-                | '*'
-                | '_'
-                | '{'
-                | '}'
-                | '['
-                | ']'
-                | '<'
-                | '>'
-                | '('
-                | ')'
-                | '#'
-                | '+'
-                | '-'
-                | '.'
-                | '!'
-                | '|'
-        ) {
-            escaped.push('\\');
-        }
-
-        escaped.push(character);
-    }
-
-    escaped
-}
-
-pub fn parse_document(content: &str, path: String) -> Result<Document> {
-    let normalized = content.replace("\r\n", "\n");
-    let (yaml, body) = split_frontmatter(&normalized, &path)?;
-    let metadata = parse_metadata(yaml, &path)?;
-
-    Ok(Document {
-        metadata,
-        body: body.to_string(),
-        path,
-        raw: content.to_string(),
-    })
-}
-
-pub fn parse_metadata_prefix(content: &str, path: &str) -> Result<Metadata> {
-    let normalized = content.replace("\r\n", "\n");
-    let (yaml, _) = split_frontmatter(&normalized, path)?;
-
-    parse_metadata(yaml, path)
-}
-
-fn split_frontmatter<'a>(content: &'a str, path: &str) -> Result<(&'a str, &'a str)> {
-    let rest = content.strip_prefix("---\n").ok_or_else(|| {
-        MakespecError::Invalid(format!(
-            "{path}: missing YAML front matter opening delimiter"
-        ))
-    })?;
-    rest.split_once("\n---\n").ok_or_else(|| {
-        MakespecError::Invalid(format!(
-            "{path}: missing YAML front matter closing delimiter"
-        ))
-    })
-}
-
-fn parse_metadata(yaml: &str, path: &str) -> Result<Metadata> {
-    let metadata: Metadata = serde_yaml_ng::from_str(yaml)
-        .map_err(|error| MakespecError::Invalid(format!("{path}: {error}")))?;
-
-    if let Some(field) = ["kind", "slug", "schema_version"]
-        .into_iter()
-        .find(|field| metadata.extra.contains_key(*field))
-    {
-        return Err(MakespecError::Invalid(format!(
-            "{path}: unsupported front matter field `{field}`"
-        )));
-    }
-
-    metadata
-        .validate()
-        .map_err(|error| MakespecError::Invalid(format!("{path}: {error}")))?;
-
-    Ok(metadata)
-}
-
-pub fn update_metadata(document: &Document, metadata: Metadata) -> Result<Document> {
-    let newline = if document.raw.starts_with("---\r\n") {
-        "\r\n"
-    } else {
-        "\n"
+/// Allocates the next number of one document kind from the highest number visible in the project
+/// and the cached high-water mark. A kind without visible records restarts at 1.
+pub fn next_number(highest_visible: Option<u32>, cached: u32) -> Result<u32> {
+    let Some(highest_visible) = highest_visible else {
+        return Ok(1);
     };
 
-    let opening = format!("---{newline}");
-    let rest = document.raw.strip_prefix(&opening).ok_or_else(|| {
-        MakespecError::Invalid(format!(
-            "{}: missing YAML front matter opening delimiter",
-            document.path
-        ))
-    })?;
-    let closing = format!("{newline}---{newline}");
-    let (_, body) = rest.split_once(&closing).ok_or_else(|| {
-        MakespecError::Invalid(format!(
-            "{}: missing YAML front matter closing delimiter",
-            document.path
-        ))
-    })?;
-
-    let yaml = serde_yaml_ng::to_string(&metadata)
-        .map_err(|error| MakespecError::Invalid(format!("invalid YAML front matter: {error}")))?;
-    let yaml = if newline == "\r\n" {
-        yaml.replace('\n', "\r\n")
-    } else {
-        yaml
-    };
-    let raw = format!("{opening}{yaml}---{newline}{body}");
-
-    parse_document(&raw, document.path.clone())
+    cached
+        .max(highest_visible)
+        .checked_add(1)
+        .ok_or_else(|| MakespecError::Invalid("document ID sequence is exhausted".into()))
 }
 
-pub fn validate_document(document: &Document) -> Vec<String> {
-    validate(document, document.metadata.status != Status::Rejected)
-}
-
-pub(crate) fn validate_document_structure(document: &Document) -> Vec<String> {
-    validate(document, false)
-}
-
-fn validate(document: &Document, complete: bool) -> Vec<String> {
-    let Ok((kind, _)) = document.metadata.validate() else {
-        return vec!["invalid document metadata".into()];
-    };
-
-    let headings = collect_headings(&document.body);
-    let mut errors = Vec::new();
-    let expected_title = format!("{}: {}", document.metadata.id, document.metadata.title);
-
-    if !headings
-        .first()
-        .is_some_and(|heading| heading.level == HeadingLevel::H1 && heading.title == expected_title)
-    {
-        errors.push("first heading must match `# <ID>: <Title>` metadata".into());
-    }
-
-    if headings
-        .iter()
-        .skip(1)
-        .any(|heading| heading.level == HeadingLevel::H1)
-    {
-        errors.push("document must contain only one level-one title heading".into());
-    }
-
-    if headings
-        .iter()
-        .any(|heading| heading.level == HeadingLevel::H2 && heading.title == "Status")
-    {
-        errors.push(
-            "status belongs only in YAML front matter; remove the `## Status` heading".into(),
-        );
-    }
-
-    let sections: &[&str] = match kind {
-        Kind::Decision => &["Context", "Decision", "Consequences", "References"],
-        Kind::Specification => &[
-            "Context",
-            "Requirements and constraints",
-            "Options",
-            "Design",
-            "Adoption",
-            "Open questions",
-            "References",
-        ],
-    };
-    let required = match kind {
-        Kind::Specification if complete => &sections[..5],
-        _ => &sections[..3],
-    };
-    let level_two: Vec<&str> = headings
-        .iter()
-        .filter_map(|heading| (heading.level == HeadingLevel::H2).then_some(heading.title.as_str()))
-        .collect();
-
-    for section in sections {
-        let count = level_two
-            .iter()
-            .filter(|heading| **heading == *section)
-            .count();
-
-        if count == 0 && required.contains(section) {
-            errors.push(format!("missing required `## {section}` section"));
-        } else if count > 1 {
-            errors.push(format!("duplicate `## {section}` sections"));
-        } else if count == 1
-            && section_text(&document.body, &headings, section)
-                .trim()
-                .is_empty()
-        {
-            errors.push(format!("`## {section}` must contain content"));
-        }
-    }
-
-    let section_order: Vec<usize> = sections
-        .iter()
-        .filter_map(|name| level_two.iter().position(|heading| heading == name))
-        .collect();
-
-    if section_order.windows(2).any(|pair| pair[0] >= pair[1]) {
-        errors.push("sections are not in template order".into());
-    }
-
-    if kind == Kind::Specification {
-        errors.extend(validate_specification_tables(
-            &document.body,
-            &headings,
-            complete,
-        ));
-    }
-
-    if complete {
-        for (line_number, line) in document.body.lines().enumerate() {
-            let trimmed = line.trim();
-
-            if trimmed.contains("Replace with") || trimmed.starts_with("[TODO") {
-                errors.push(format!(
-                    "unresolved template placeholder on body line {}",
-                    line_number + 1
-                ));
-            }
-        }
-    }
-
-    errors
-}
-
-struct Heading {
-    level: HeadingLevel,
+/// What an existing record must match to count as the record initialization would create.
+#[derive(Clone, Debug)]
+pub struct SeedIdentity {
+    id: DocumentId,
     title: String,
-    range: Range<usize>,
 }
 
-fn collect_headings(markdown: &str) -> Vec<Heading> {
-    let mut headings = Vec::new();
-    let mut current: Option<Heading> = None;
-
-    for (event, range) in Parser::new_ext(markdown, Options::ENABLE_TABLES).into_offset_iter() {
-        match event {
-            Event::Start(Tag::Heading { level, .. }) => {
-                current = Some(Heading {
-                    level,
-                    title: String::new(),
-                    range,
-                });
-            }
-            Event::Text(text) | Event::Code(text) => {
-                if let Some(heading) = current.as_mut() {
-                    heading.title.push_str(&text);
-                }
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                if let Some(mut heading) = current.take() {
-                    heading.range.end = range.end;
-                    headings.push(heading);
-                }
-            }
-            _ => {}
+impl SeedIdentity {
+    pub fn of(document: &Document) -> Self {
+        Self {
+            id: document.metadata().id(),
+            title: document.metadata().title().to_string(),
         }
     }
 
-    headings
-}
-
-type Table = Vec<Vec<String>>;
-
-enum Criterion {
-    Requirement(String),
-    Constraint,
-}
-
-fn validate_specification_tables(
-    markdown: &str,
-    headings: &[Heading],
-    complete: bool,
-) -> Vec<String> {
-    let criteria_text = section_text(markdown, headings, "Requirements and constraints");
-    let criteria_headings = collect_headings(criteria_text);
-    let mut errors = Vec::new();
-
-    for section in ["Requirements", "Constraints"] {
-        let count = criteria_headings
-            .iter()
-            .filter(|heading| heading.level == HeadingLevel::H3 && heading.title == section)
-            .count();
-
-        if count == 0 && section == "Requirements" {
-            errors.push("missing required `### Requirements` subsection".into());
-        } else if count > 1 {
-            errors.push(format!("duplicate `### {section}` subsections"));
-        }
-    }
-
-    let requirements = collect_tables(section_text(
-        criteria_text,
-        &criteria_headings,
-        "Requirements",
-    ));
-    let requirement_rows = table_rows(
-        &requirements,
-        &["id", "priority", "requirement"],
-        "Requirements",
-        &mut errors,
-    );
-    let mut criteria = validate_requirements(requirement_rows, &mut errors);
-
-    if criteria_headings
-        .iter()
-        .any(|heading| heading.level == HeadingLevel::H3 && heading.title == "Constraints")
-    {
-        let constraints = collect_tables(section_text(
-            criteria_text,
-            &criteria_headings,
-            "Constraints",
-        ));
-        let constraint_rows = table_rows(
-            &constraints,
-            &["id", "constraint"],
-            "Constraints",
-            &mut errors,
-        );
-
-        validate_constraints(constraint_rows, &mut criteria, &mut errors);
-    }
-
-    if !criteria.keys().any(|id| id.starts_with("FR-")) {
-        errors.push("specification comparison requires at least one functional requirement".into());
-    }
-
-    let options_text = section_text(markdown, headings, "Options");
-
-    validate_options(options_text, &criteria, complete, &mut errors);
-
-    errors
-}
-
-fn validate_requirements(
-    rows: &[Vec<String>],
-    errors: &mut Vec<String>,
-) -> BTreeMap<String, Criterion> {
-    let mut criteria = BTreeMap::new();
-
-    for row in rows {
-        if row.len() != 3 {
-            errors.push("requirement table row must have three cells".into());
-            continue;
-        }
-
-        let id = row[0].trim().to_ascii_uppercase();
-        let id_number = id.strip_prefix("NFR-").or_else(|| id.strip_prefix("FR-"));
-
-        if !id_number.is_some_and(|number| {
-            number.len() >= 3 && number.bytes().all(|byte| byte.is_ascii_digit())
-        }) {
-            errors.push(format!("invalid requirement ID `{}`", row[0]));
-            continue;
-        }
-
-        let priority = row[1].trim().to_ascii_uppercase();
-
-        if !matches!(priority.as_str(), "MUST" | "SHOULD" | "MAY") {
-            errors.push(format!(
-                "criterion `{id}` has invalid priority `{}`",
-                row[1]
-            ));
-        }
-
-        if row[2].trim().is_empty() {
-            errors.push(format!("criterion `{id}` needs a description"));
-        }
-
-        if criteria
-            .insert(id.clone(), Criterion::Requirement(priority))
-            .is_some()
+    /// Fails unless `document` is a complete, accepted record with this ID and title at
+    /// `expected_path`.
+    pub fn validate(&self, document: &Document, expected_path: &str) -> Result<()> {
+        if document.path() != expected_path
+            || document.metadata().id() != self.id
+            || document.metadata().title() != self.title
+            || document.metadata().status() != Status::Accepted
         {
-            errors.push(format!("duplicate criterion ID `{id}`"));
-        }
-    }
-
-    criteria
-}
-
-fn validate_constraints(
-    rows: &[Vec<String>],
-    criteria: &mut BTreeMap<String, Criterion>,
-    errors: &mut Vec<String>,
-) {
-    for row in rows {
-        if row.len() != 2 {
-            errors.push("constraint table row must have two cells".into());
-            continue;
+            return Err(MakespecError::Invalid(format!(
+                "initialization conflict: existing {} does not match the accepted seed record",
+                document.path()
+            )));
         }
 
-        let id = row[0].trim().to_ascii_uppercase();
-        let id_number = id.strip_prefix("C-");
+        let errors = validate_document(document);
 
-        if !id_number.is_some_and(|number| {
-            number.len() >= 3 && number.bytes().all(|byte| byte.is_ascii_digit())
-        }) {
-            errors.push(format!("invalid constraint ID `{}`", row[0]));
-            continue;
+        if !errors.is_empty() {
+            return Err(MakespecError::Invalid(format!(
+                "existing seed {} is invalid: {}",
+                self.id,
+                errors.join("; ")
+            )));
         }
 
-        if row[1].trim().is_empty() {
-            errors.push(format!("constraint `{id}` needs a description"));
-        }
-
-        if criteria.insert(id.clone(), Criterion::Constraint).is_some() {
-            errors.push(format!("duplicate criterion ID `{id}`"));
-        }
+        Ok(())
     }
-}
-
-fn validate_options(
-    options_text: &str,
-    criteria: &BTreeMap<String, Criterion>,
-    complete: bool,
-    errors: &mut Vec<String>,
-) {
-    let themes: Vec<Heading> = collect_headings(options_text)
-        .into_iter()
-        .filter(|heading| heading.level == HeadingLevel::H3)
-        .collect();
-    let mut seen_criteria = BTreeSet::new();
-
-    if themes.is_empty() {
-        seen_criteria.extend(validate_comparison(
-            &collect_tables(options_text),
-            criteria,
-            options_text,
-            complete,
-            errors,
-        ));
-    } else {
-        let preamble = &options_text[..themes[0].range.start];
-
-        if !collect_tables(preamble).is_empty()
-            || preamble
-                .lines()
-                .any(|line| line.trim().starts_with("**Chosen option:**"))
-        {
-            errors.push(
-                "`## Options` comparisons and choices must be inside a named theme when using themes"
-                    .into(),
-            );
-        }
-
-        let mut names = BTreeSet::new();
-
-        for (index, theme) in themes.iter().enumerate() {
-            if theme.title.trim().is_empty()
-                || !names.insert(theme.title.trim().to_ascii_lowercase())
-            {
-                errors.push("option themes must have unique, non-empty names".into());
-            }
-
-            let end = themes
-                .get(index + 1)
-                .map_or(options_text.len(), |heading| heading.range.start);
-            let text = &options_text[theme.range.end..end];
-            let mut theme_errors = Vec::new();
-
-            seen_criteria.extend(validate_comparison(
-                &collect_tables(text),
-                criteria,
-                text,
-                complete,
-                &mut theme_errors,
-            ));
-            errors.extend(
-                theme_errors
-                    .into_iter()
-                    .map(|error| format!("option theme `{}`: {error}", theme.title)),
-            );
-        }
-    }
-
-    for criterion in criteria.keys() {
-        if complete && !seen_criteria.contains(criterion) {
-            errors.push(format!("comparison has no row for `{criterion}`"));
-        }
-    }
-}
-
-fn validate_comparison(
-    tables: &[Table],
-    criteria: &BTreeMap<String, Criterion>,
-    options_text: &str,
-    complete: bool,
-    errors: &mut Vec<String>,
-) -> BTreeSet<String> {
-    let choices: Vec<&str> = options_text
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("**Chosen option:**"))
-        .map(str::trim)
-        .collect();
-    let chosen = choices.first().copied().unwrap_or_default();
-    let mut seen_criteria = BTreeSet::new();
-
-    if choices.len() > 1 {
-        errors.push("`## Options` must name at most one chosen option".into());
-    }
-
-    if tables.len() > 1 {
-        errors.push("`## Options` must contain exactly one canonical table".into());
-    }
-
-    let Some(comparison_table) = tables.first() else {
-        errors.push("`## Options` is missing its comparison table".into());
-
-        return seen_criteria;
-    };
-    let Some(headers) = comparison_table.first() else {
-        errors.push("`## Options` table is empty".into());
-
-        return seen_criteria;
-    };
-
-    if headers.len() < 3 || !headers[0].trim().eq_ignore_ascii_case("criterion id") {
-        errors.push(
-            "comparison table must start with `Criterion ID` followed by at least two option columns".into(),
-        );
-    }
-
-    let options: Vec<String> = headers
-        .iter()
-        .skip(1)
-        .map(|name| name.trim().to_string())
-        .collect();
-    let mut unique_options = BTreeSet::new();
-
-    for option in &options {
-        if option.is_empty() || !unique_options.insert(option.to_ascii_lowercase()) {
-            errors.push("comparison option columns must have unique, non-empty names".into());
-        }
-    }
-
-    if (complete && chosen.is_empty())
-        || (!chosen.is_empty()
-            && !options
-                .iter()
-                .any(|option| option.eq_ignore_ascii_case(chosen)))
-    {
-        errors.push("`## Options` must name a chosen option that appears in the table".into());
-    }
-
-    for row in comparison_table.iter().skip(1) {
-        if row.len() != headers.len() {
-            errors.push("comparison row must have one cell for every option".into());
-            continue;
-        }
-
-        let criterion = row[0].trim().to_ascii_uppercase();
-        let Some(priority) = criteria.get(&criterion) else {
-            errors.push(format!(
-                "comparison references unknown criterion `{criterion}`"
-            ));
-            continue;
-        };
-
-        if !seen_criteria.insert(criterion.clone()) {
-            errors.push(format!("comparison repeats criterion `{criterion}`"));
-        }
-
-        for (option, assessment) in options.iter().zip(row.iter().skip(1)) {
-            if !complete && assessment.trim().is_empty() {
-                continue;
-            }
-
-            let Some((label, explanation)) = assessment.split_once(" - ") else {
-                errors.push(format!(
-                    "comparison cell for `{criterion}` and `{option}` needs a label and explanation separated by ` - `"
-                ));
-                continue;
-            };
-
-            if explanation.trim().is_empty() {
-                errors.push(format!(
-                    "comparison cell for `{criterion}` and `{option}` needs an explanation"
-                ));
-            }
-
-            let label = label.trim().to_ascii_lowercase();
-
-            match priority {
-                Criterion::Requirement(priority) => {
-                    if !matches!(
-                        label.as_str(),
-                        "does not meet" | "partially meets" | "fully meets"
-                    ) {
-                        errors.push(format!(
-                            "invalid requirement label `{label}` for `{criterion}`"
-                        ));
-                    }
-
-                    if complete
-                        && priority == "MUST"
-                        && label != "fully meets"
-                        && option.eq_ignore_ascii_case(chosen)
-                    {
-                        errors.push("chosen option does not fully meet a MUST requirement".into());
-                    }
-                }
-                Criterion::Constraint => {
-                    if !matches!(label.as_str(), "pass" | "fail") {
-                        errors.push(format!(
-                            "constraint `{criterion}` assessment must be PASS or FAIL"
-                        ));
-                    }
-
-                    if complete && label == "fail" && option.eq_ignore_ascii_case(chosen) {
-                        errors.push("chosen option fails a constraint".into());
-                    }
-                }
-            }
-        }
-    }
-
-    if complete && seen_criteria.is_empty() {
-        errors.push("comparison table must assess at least one criterion".into());
-    }
-
-    seen_criteria
-}
-
-fn table_rows<'a>(
-    tables: &'a [Table],
-    required_headers: &[&str],
-    section: &str,
-    errors: &mut Vec<String>,
-) -> &'a [Vec<String>] {
-    if tables.len() > 1 {
-        errors.push(format!(
-            "`### {section}` must contain exactly one canonical table"
-        ));
-    }
-
-    let Some(table) = tables.first() else {
-        errors.push(format!("`### {section}` is missing its table"));
-
-        return &[];
-    };
-    let Some(headers) = table.first() else {
-        errors.push(format!("`### {section}` table is empty"));
-
-        return &[];
-    };
-
-    let normalized: Vec<String> = headers
-        .iter()
-        .map(|header| header.trim().to_ascii_lowercase())
-        .collect();
-
-    for required in required_headers {
-        if !normalized.iter().any(|header| header == required) {
-            errors.push(format!(
-                "`### {section}` table is missing `{required}` column"
-            ));
-        }
-    }
-
-    if normalized.len() != required_headers.len()
-        || !normalized
-            .iter()
-            .map(String::as_str)
-            .eq(required_headers.iter().copied())
-    {
-        errors.push(format!(
-            "`### {section}` table columns are not in canonical order"
-        ));
-    }
-
-    &table[1..]
-}
-
-fn section_text<'a>(markdown: &'a str, headings: &[Heading], section: &str) -> &'a str {
-    let Some(index) = headings.iter().position(|heading| heading.title == section) else {
-        return "";
-    };
-    let selected = &headings[index];
-    let end = headings[index + 1..]
-        .iter()
-        .find(|heading| heading.level <= selected.level)
-        .map_or(markdown.len(), |heading| heading.range.start);
-
-    &markdown[selected.range.end..end]
-}
-
-fn collect_tables(markdown: &str) -> Vec<Table> {
-    let parser = Parser::new_ext(markdown, Options::ENABLE_TABLES);
-    let mut tables = Vec::new();
-    let mut table = Vec::new();
-    let mut row = Vec::new();
-    let mut cell: Option<String> = None;
-
-    for event in parser {
-        match event {
-            Event::Start(Tag::TableCell) => cell = Some(String::new()),
-            Event::Text(text) | Event::Code(text) => {
-                if let Some(cell) = cell.as_mut() {
-                    cell.push_str(&text);
-                }
-            }
-            Event::End(TagEnd::TableCell) => {
-                if let Some(cell) = cell.take() {
-                    row.push(cell.trim().to_string());
-                }
-            }
-            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
-                table.push(std::mem::take(&mut row));
-            }
-            Event::End(TagEnd::Table) => {
-                tables.push(std::mem::take(&mut table));
-            }
-            _ => {}
-        }
-    }
-
-    tables
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn slugify_transliterates_and_rejects_paths() {
-        assert_eq!(slugify("Use naïve search").unwrap(), "use-naive-search");
-        assert!(slugify("../escape").is_err());
-        assert!(slugify("東京").unwrap().is_ascii());
-    }
 
     #[test]
     fn status_transitions_follow_the_lifecycle() {
@@ -1070,176 +774,55 @@ mod tests {
     }
 
     #[test]
-    fn section_extraction_respects_nested_headings_and_code_examples() {
-        let markdown = "## Context\n\nExample:\n\n```md\n## Options\n```\n\nStill context.\n\n## Requirements and constraints\n\n### Requirements\n\nBehavior.\n\n### Constraints\n\nLimits.\n\n## Options\n\nChoices.";
-        let headings = collect_headings(markdown);
-
-        assert!(section_text(markdown, &headings, "Context").contains("Still context."));
-        assert_eq!(
-            section_text(markdown, &headings, "Requirements").trim(),
-            "Behavior."
-        );
-        assert_eq!(
-            section_text(markdown, &headings, "Constraints").trim(),
-            "Limits."
-        );
-        assert_eq!(
-            section_text(markdown, &headings, "Options").trim(),
-            "Choices."
-        );
-    }
-
-    const GROUPED_SPECIFICATION: &str = r#"## Requirements and constraints
-
-### Requirements
-
-| ID | Priority | Requirement |
-| --- | --- | --- |
-| FR-001 | MUST | Users can publish offers. |
-| NFR-001 | MUST | Clients support the required platforms. |
-
-### Constraints
-
-| ID | Constraint |
-| --- | --- |
-| C-001 | Use no AI providers. |
-
-## Options
-
-### User experience
-
-| Criterion ID | Moderated offers | Direct offers |
-| --- | --- | --- |
-| FR-001 | Fully meets - Reviewed offers are published. | Fully meets - Users publish immediately. |
-| C-001 | PASS - Review is manual. | PASS - Publication is deterministic. |
-
-**Chosen option:** Moderated offers
-
-### Technical stack
-
-| Criterion ID | Flutter | React Native | Native clients |
-| --- | --- | --- | --- |
-| NFR-001 | Fully meets - Targets all required platforms. | Fully meets - Includes a web client. | Fully meets - Separate clients cover each platform. |
-| C-001 | PASS - No AI dependency. | PASS - No AI dependency. | PASS - No AI dependency. |
-
-**Chosen option:** Flutter
-"#;
-
-    #[test]
-    fn specification_themes_validate_local_choices_and_collective_coverage() {
-        let headings = collect_headings(GROUPED_SPECIFICATION);
-        let errors = validate_specification_tables(GROUPED_SPECIFICATION, &headings, true);
-
-        assert!(errors.is_empty(), "{errors:?}");
-    }
-
-    #[test]
-    fn specification_themes_reject_incomplete_or_ineligible_choices() {
-        for (from, to, expected) in [
-            (
-                "**Chosen option:** Flutter",
-                "",
-                "must name a chosen option",
-            ),
-            (
-                "**Chosen option:** Flutter",
-                "**Chosen option:** Moderated offers",
-                "must name a chosen option",
-            ),
-            (
-                "Fully meets - Targets all required platforms.",
-                "Partially meets - Missing a required platform.",
-                "does not fully meet a MUST",
-            ),
-            (
-                "PASS - No AI dependency.",
-                "FAIL - Requires an AI provider.",
-                "fails a constraint",
-            ),
-            (
-                "| NFR-001 | Fully meets - Targets all required platforms. | Fully meets - Includes a web client. | Fully meets - Separate clients cover each platform. |",
-                "",
-                "comparison has no row for `NFR-001`",
-            ),
-            (
-                "### Technical stack",
-                "### User experience",
-                "unique, non-empty",
-            ),
-            (
-                "**Chosen option:** Flutter",
-                "**Chosen option:** Flutter\n\n**Chosen option:** Native clients",
-                "at most one chosen option",
-            ),
-            ("### Technical stack", "", "exactly one canonical table"),
-            ("### User experience", "", "inside a named theme"),
-            (
-                "## Options",
-                "## Options\n\n### Infrastructure\n\n| Criterion ID | Hosted | Self-hosted |\n| --- | --- | --- |\n\n**Chosen option:** Hosted",
-                "must assess at least one criterion",
-            ),
-            (
-                "| NFR-001 | Fully meets",
-                "| NFR-099 | Fully meets",
-                "unknown criterion `NFR-099`",
-            ),
-        ] {
-            let body = GROUPED_SPECIFICATION.replace(from, to);
-            let errors = validate_specification_tables(&body, &collect_headings(&body), true);
-
-            assert!(
-                errors.iter().any(|error| error.contains(expected)),
-                "expected {expected:?}, got {errors:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn comparison_option_count_has_a_minimum_but_no_fixed_target() {
-        let criteria = BTreeMap::from([("FR-001".into(), Criterion::Requirement("MUST".into()))]);
-
-        for count in 1..=5 {
-            let mut headers = vec!["Criterion ID".into()];
-            let mut row = vec!["FR-001".into()];
-
-            for number in 1..=count {
-                headers.push(format!("Approach {number}"));
-                row.push("Fully meets - Supports publication.".into());
-            }
-
-            let mut errors = Vec::new();
-
-            validate_comparison(
-                &[vec![headers, row]],
-                &criteria,
-                "**Chosen option:** Approach 1",
-                true,
-                &mut errors,
-            );
-
-            assert_eq!(errors.is_empty(), count >= 2, "{errors:?}");
-        }
-    }
-
-    #[test]
     fn document_ids_use_canonical_positive_sequences() {
-        assert_eq!(parse_id("ADR-0001").unwrap(), ("ADR", 1));
-        assert_eq!(parse_id("RFC-10000").unwrap(), ("RFC", 10_000));
-        assert!(parse_id("ADR-0000").is_err());
-        assert!(parse_id("ADR-00001").is_err());
+        assert_eq!(
+            "ADR-0001".parse::<DocumentId>().unwrap(),
+            DocumentId::new(Kind::Decision, 1).unwrap()
+        );
+        assert_eq!(
+            "RFC-10000".parse::<DocumentId>().unwrap(),
+            DocumentId::new(Kind::Specification, 10_000).unwrap()
+        );
+        assert!("ADR-0000".parse::<DocumentId>().is_err());
+        assert!("ADR-00001".parse::<DocumentId>().is_err());
+    }
+
+    #[test]
+    fn document_size_limit_includes_metadata_and_expanding_identifiers() {
+        let new_document = |body: String| {
+            NewDocument::new(Kind::Decision, "Bounded record".into(), body, "2026-11-09").unwrap()
+        };
+        let overhead = new_document(String::new())
+            .build(9999, Status::Proposed)
+            .unwrap()
+            .raw()
+            .len();
+        let document = new_document("x".repeat(MAX_DOCUMENT_BYTES as usize - overhead));
+
+        assert_eq!(
+            document.build(9999, Status::Proposed).unwrap().raw().len(),
+            MAX_DOCUMENT_BYTES as usize
+        );
+        assert!(document.build(10_000, Status::Proposed).is_err());
+    }
+
+    const BODY: &str =
+        "## Context\n\nIssue.\n\n## Decision\n\nChoice.\n\n## Consequences\n\nTrade-off.";
+
+    fn content(extra: &str) -> String {
+        format!(
+            "---\nid: ADR-0001\ntitle: A focused decision\ndate: 2026-11-09\nstatus: proposed\n{extra}---\n\n# ADR-0001: A focused decision\n\n{BODY}"
+        )
     }
 
     #[test]
     fn unrelated_front_matter_fields_are_preserved_when_documents_are_updated() {
-        let content = "---\nid: ADR-0001\ntitle: A focused decision\ndate: 2026-11-09\nstatus: proposed\nowner: platform\n---\n\n# ADR-0001: A focused decision\n\n## Context\n\nIssue.\n\n## Decision\n\nChoice.\n\n## Consequences\n\nTrade-off.";
-        let document =
-            parse_document(content, "docs/decisions/0001-focused-decision.md".into()).unwrap();
-        let mut metadata = document.metadata.clone();
-        metadata.status = Status::Accepted;
+        let document = parse_document(&content("owner: platform\n"), "record.md".into()).unwrap();
+        let metadata = document.metadata().changed(StatusChange::Accepted).unwrap();
 
-        let updated = update_metadata(&document, metadata).unwrap();
+        let updated = update_metadata(&document, &metadata).unwrap();
 
-        assert!(updated.raw.contains("owner: platform"));
+        assert!(updated.raw().contains("owner: platform"));
     }
 
     #[test]
@@ -1249,10 +832,8 @@ mod tests {
             "slug: focused-decision",
             "schema_version: 1",
         ] {
-            let content = format!(
-                "---\nid: ADR-0001\ntitle: A focused decision\ndate: 2026-11-09\nstatus: proposed\n{field}\n---\n\n# ADR-0001: A focused decision\n\n## Context\n\nIssue.\n\n## Decision\n\nChoice.\n\n## Consequences\n\nTrade-off."
-            );
-            let error = parse_document(content.as_str(), "record.md".into()).unwrap_err();
+            let error =
+                parse_document(&content(&format!("{field}\n")), "record.md".into()).unwrap_err();
             let field_name = field.split_once(':').unwrap().0;
 
             assert!(
@@ -1264,95 +845,28 @@ mod tests {
     }
 
     #[test]
-    fn decision_requires_nygard_sections_except_body_status() {
-        let doc = Document {
-            metadata: Metadata {
-                id: "ADR-0001".into(),
-                title: "Use a focused record".into(),
-                date: "2026-11-09".into(),
-                status: Status::Proposed,
-                superseded_by: None,
-                extra: BTreeMap::new(),
-            },
-            body: "# ADR-0001: Use a focused record\n\n## Context\n\nIssue.\n\n## Decision\n\nChoice.\n\n## Consequences\n\nTrade-off.".into(),
-            path: "docs/decisions/0001-use-a-focused-record.md".into(),
-            raw: String::new(),
-        };
-
-        assert!(validate_document(&doc).is_empty());
-
-        let mut with_status = doc.clone();
-        with_status.body = with_status
-            .body
-            .replace("## Context", "## Status\n\nproposed\n\n## Context");
-
-        assert!(
-            validate_document(&with_status)
-                .iter()
-                .any(|error| error.contains("status belongs only"))
-        );
-    }
-
-    #[test]
-    fn rendered_heading_preserves_markdown_special_characters_in_title() {
-        let title = "Choose [links](safely) and `code`";
-        let document = NewDocument {
-            kind: Kind::Decision,
-            title: title.into(),
-            slug: slugify(title).unwrap(),
-            date: "2026-11-09".into(),
-            body: "## Context\n\nIssue.\n\n## Decision\n\nChoice.\n\n## Consequences\n\nTrade-off."
-                .into(),
-        }
-        .build(1, Status::Proposed)
-        .unwrap();
-
-        assert!(validate_document(&document).is_empty());
-    }
-
-    #[test]
-    fn document_size_limit_includes_metadata_and_expanding_identifiers() {
-        let mut document = NewDocument {
-            kind: Kind::Decision,
-            title: "Bounded record".into(),
-            slug: "bounded-record".into(),
-            date: "2026-11-09".into(),
-            body: String::new(),
-        };
-        let overhead = document.build(9999, Status::Proposed).unwrap().raw.len();
-
-        document.body = "x".repeat(MAX_DOCUMENT_BYTES as usize - overhead);
-
-        assert_eq!(
-            document.build(9999, Status::Proposed).unwrap().raw.len(),
-            MAX_DOCUMENT_BYTES as usize
-        );
-        assert!(document.build(10_000, Status::Proposed).is_err());
-    }
-
-    #[test]
     fn metadata_updates_preserve_crlf_body_bytes() {
-        let metadata = Metadata {
-            id: "ADR-0001".into(),
-            title: "Keep body line endings".into(),
-            date: "2026-11-09".into(),
-            status: Status::Proposed,
-            superseded_by: None,
-            extra: BTreeMap::new(),
-        };
+        let raw = content("").replace('\n', "\r\n");
+        let document = parse_document(&raw, "record.md".into()).unwrap();
+        let metadata = document.metadata().changed(StatusChange::Accepted).unwrap();
 
-        let raw = render_document(
-            &metadata,
-            "## Context\n\nIssue.\n\n## Decision\n\nChoice.\n\n## Consequences\n\nTrade-off.",
-        )
-        .unwrap()
-        .replace('\n', "\r\n");
-        let document = parse_document(&raw, "docs/decisions/0001-title.md".into()).unwrap();
-        let mut accepted_metadata = metadata;
-        accepted_metadata.status = Status::Accepted;
+        let updated = update_metadata(&document, &metadata).unwrap();
 
-        let updated = update_metadata(&document, accepted_metadata).unwrap();
+        assert!(updated.raw().ends_with("## Consequences\r\n\r\nTrade-off."));
+    }
 
-        assert!(updated.raw.ends_with("## Consequences\r\n\r\nTrade-off."));
+    #[test]
+    fn slugify_transliterates_and_rejects_paths() {
+        assert_eq!(slugify("Use naïve search").unwrap(), "use-naive-search");
+        assert!(slugify("../escape").is_err());
+        assert!(slugify("東京").unwrap().is_ascii());
+    }
+
+    #[test]
+    fn numbers_continue_from_the_highest_known_value() {
+        assert_eq!(next_number(Some(2), 9).unwrap(), 10);
+        assert_eq!(next_number(Some(12), 9).unwrap(), 13);
+        assert_eq!(next_number(None, 9).unwrap(), 1);
+        assert!(next_number(Some(u32::MAX), 0).is_err());
     }
 }
