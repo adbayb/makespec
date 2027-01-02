@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::hexagon::{
-    domain::document::{Document, Status, slugify, validate_document},
-    domain::error::Result,
+    domain::{
+        document::Document, document::DocumentId, document::Status, document::slugify,
+        error::Result, validation::validate_document,
+    },
     ports::{driven::project_store::ProjectStorePort, driver::check_documents::CheckDocumentsPort},
 };
 
@@ -18,76 +20,66 @@ impl<'a> CheckDocuments<'a> {
 
 impl CheckDocumentsPort for CheckDocuments<'_> {
     fn check(&self) -> Result<Vec<String>> {
-        let documents = self.store.documents()?;
+        let mut documents = Vec::new();
         let mut errors = Vec::new();
-        let mut by_id = BTreeMap::new();
 
-        for document in &documents {
-            let path = &document.path;
-
-            match document.metadata.validate() {
-                Ok((kind, number)) => {
-                    let expected_prefix = format!("docs/{}/{number:04}-", kind.directory());
-                    let valid_filename = path
-                        .strip_prefix(&expected_prefix)
-                        .and_then(|filename| filename.strip_suffix(".md"))
-                        .is_some_and(|slug| {
-                            slugify(slug).is_ok_and(|normalized_slug| normalized_slug == slug)
-                        });
-
-                    if !valid_filename {
-                        errors.push(format!(
-                            "{path}: filename must start with `{expected_prefix}` and end in a kebab-case `.md` slug"
-                        ));
-                    }
-
-                    if by_id
-                        .insert(document.metadata.id.as_str(), document)
-                        .is_some()
-                    {
-                        errors.push(format!(
-                            "{path}: duplicate {} identifier number {number:04}",
-                            kind.as_str()
-                        ));
-                    }
-
-                    errors.extend(
-                        validate_document(document)
-                            .into_iter()
-                            .map(|error| format!("{path}: {error}")),
-                    );
-                }
-                Err(error) => errors.push(format!("{path}: {error}")),
+        for document in self.store.documents()? {
+            match document {
+                Ok(document) => documents.push(document),
+                Err(error) => errors.push(error.to_string()),
             }
         }
 
+        let mut by_id = BTreeMap::new();
+
         for document in &documents {
-            let metadata = &document.metadata;
-            let Some(target_id) = metadata.superseded_by.as_deref() else {
+            let path = document.path();
+            let id = document.metadata().id();
+
+            if !has_canonical_filename(document) {
+                errors.push(format!(
+                    "{path}: filename must start with `{}` and end in a kebab-case `.md` slug",
+                    expected_prefix(id)
+                ));
+            }
+
+            if by_id.insert(id, document).is_some() {
+                errors.push(format!(
+                    "{path}: duplicate {} identifier number {:04}",
+                    id.kind(),
+                    id.number()
+                ));
+            }
+
+            errors.extend(
+                validate_document(document)
+                    .into_iter()
+                    .map(|error| format!("{path}: {error}")),
+            );
+        }
+
+        for document in &documents {
+            let path = document.path();
+            let Some(target_id) = document.metadata().superseded_by() else {
                 continue;
             };
 
-            match by_id.get(target_id) {
+            match by_id.get(&target_id) {
                 Some(target)
                     if matches!(
-                        target.metadata.status,
+                        target.metadata().status(),
                         Status::Accepted | Status::Deprecated | Status::Superseded
                     ) => {}
                 Some(_) => errors.push(format!(
-                    "{}: supersession target `{target_id}` has an invalid status",
-                    document.path
+                    "{path}: supersession target `{target_id}` has an invalid status"
                 )),
                 None => errors.push(format!(
-                    "{}: supersession target `{target_id}` does not exist",
-                    document.path
+                    "{path}: supersession target `{target_id}` does not exist"
                 )),
             }
 
-            if supersession_reaches(target_id, &metadata.id, &by_id) {
-                errors.push(format!(
-                    "{}: supersession chain contains a cycle",
-                    document.path
-                ));
+            if supersession_reaches(target_id, document.metadata().id(), &by_id) {
+                errors.push(format!("{path}: supersession chain contains a cycle"));
             }
         }
 
@@ -95,7 +87,23 @@ impl CheckDocumentsPort for CheckDocuments<'_> {
     }
 }
 
-fn supersession_reaches(start: &str, sought: &str, documents: &BTreeMap<&str, &Document>) -> bool {
+fn expected_prefix(id: DocumentId) -> String {
+    format!("docs/{}/{:04}-", id.kind().directory(), id.number())
+}
+
+fn has_canonical_filename(document: &Document) -> bool {
+    document
+        .path()
+        .strip_prefix(&expected_prefix(document.metadata().id()))
+        .and_then(|filename| filename.strip_suffix(".md"))
+        .is_some_and(|slug| slugify(slug).is_ok_and(|normalized| normalized == slug))
+}
+
+fn supersession_reaches(
+    start: DocumentId,
+    sought: DocumentId,
+    documents: &BTreeMap<DocumentId, &Document>,
+) -> bool {
     let mut current = start;
     let mut visited = BTreeSet::new();
 
@@ -105,8 +113,8 @@ fn supersession_reaches(start: &str, sought: &str, documents: &BTreeMap<&str, &D
         }
 
         let Some(next) = documents
-            .get(current)
-            .and_then(|document| document.metadata.superseded_by.as_deref())
+            .get(&current)
+            .and_then(|document| document.metadata().superseded_by())
         else {
             return false;
         };
@@ -115,4 +123,50 @@ fn supersession_reaches(start: &str, sought: &str, documents: &BTreeMap<&str, &D
     }
 
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hexagon::use_cases::tests::{StoreDouble, decision, superseded_decision};
+
+    #[test]
+    fn supersession_cycles_are_reported() {
+        let store = StoreDouble::new(vec![
+            superseded_decision(1, "ADR-0002"),
+            superseded_decision(2, "ADR-0001"),
+        ]);
+
+        let errors = CheckDocuments::new(&store).check().unwrap();
+
+        assert!(
+            errors.iter().any(|error| error.contains("cycle")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn missing_supersession_targets_are_reported() {
+        let store = StoreDouble::new(vec![
+            decision(1, "accepted"),
+            superseded_decision(2, "ADR-0009"),
+        ]);
+
+        let errors = CheckDocuments::new(&store).check().unwrap();
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("does not exist"), "{errors:?}");
+    }
+
+    #[test]
+    fn duplicate_identifiers_are_reported() {
+        let store = StoreDouble::new(vec![decision(1, "accepted"), decision(1, "accepted")]);
+
+        let errors = CheckDocuments::new(&store).check().unwrap();
+
+        assert!(
+            errors.iter().any(|error| error.contains("duplicate")),
+            "{errors:?}"
+        );
+    }
 }

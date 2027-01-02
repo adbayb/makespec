@@ -444,6 +444,134 @@ fn terminal_output_escapes_controls_in_titles_and_errors() {
     }
 }
 
+#[test]
+fn concurrent_supersessions_never_store_a_cycle() {
+    for _ in 0..10 {
+        let project = initialized_project();
+        let created = create(project.path(), "decision", "Other choice", DECISION_BODY);
+
+        assert!(created.status.success());
+        assert!(
+            run(project.path(), &["status", "ADR-0002", "accepted"])
+                .status
+                .success()
+        );
+
+        let children =
+            [("ADR-0001", "ADR-0002"), ("ADR-0002", "ADR-0001")].map(|(id, replacement)| {
+                makespec()
+                    .current_dir(project.path())
+                    .args(["status", id, "superseded", replacement])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            });
+        let succeeded = children
+            .map(|child| child.wait_with_output().unwrap().status.success())
+            .into_iter()
+            .filter(|success| *success)
+            .count();
+
+        assert_eq!(succeeded, 1);
+        assert!(run(project.path(), &["check"]).status.success());
+    }
+}
+
+#[test]
+fn check_reports_every_unreadable_record() {
+    let project = initialized_project();
+
+    for number in [2, 3] {
+        std::fs::write(
+            project
+                .path()
+                .join(format!("docs/decisions/000{number}-bad.md")),
+            format!("---\nid: ADR-000{number}\ntitle: Bad\ndate: nope\nstatus: proposed\n---\n"),
+        )
+        .unwrap();
+    }
+
+    let checked = run(project.path(), &["check"]);
+    let errors = String::from_utf8_lossy(&checked.stderr);
+
+    assert!(!checked.status.success());
+    assert!(errors.contains("0002-bad.md"), "{errors}");
+    assert!(errors.contains("0003-bad.md"), "{errors}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unusable_cache_variables_fall_back_to_the_home_directory() {
+    for value in ["", "relative/cache"] {
+        let project = tempdir().unwrap();
+        let home = tempdir().unwrap();
+        let initialized = makespec()
+            .current_dir(project.path())
+            .env("XDG_CACHE_HOME", value)
+            .env("HOME", home.path())
+            .arg("init")
+            .output()
+            .unwrap();
+
+        assert!(
+            initialized.status.success(),
+            "{}",
+            String::from_utf8_lossy(&initialized.stderr)
+        );
+        assert!(home.path().join(".cache/makespec/locks").is_dir());
+        assert!(!project.path().join("relative").exists());
+    }
+}
+
+#[test]
+fn reinitialization_changes_nothing() {
+    let project = initialized_project();
+    let seed = project
+        .path()
+        .join("docs/decisions/0001-use-makespec-to-manage-decisions-and-specifications.md");
+    let original = std::fs::read_to_string(&seed).unwrap();
+
+    assert!(run(project.path(), &["init"]).status.success());
+    assert!(run(project.path(), &["check"]).status.success());
+    assert_eq!(std::fs::read_to_string(&seed).unwrap(), original);
+    assert_eq!(
+        std::fs::read_dir(project.path().join("docs/decisions"))
+            .unwrap()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn reinitialization_preserves_specifications_and_their_sequence() {
+    let project = initialized_project();
+    let placeholder = project.path().join("docs/specifications/.gitkeep");
+
+    assert!(
+        create(
+            project.path(),
+            "specification",
+            "Project functionality",
+            SPECIFICATION_BODY
+        )
+        .status
+        .success()
+    );
+    std::fs::remove_file(&placeholder).unwrap();
+    assert!(run(project.path(), &["init"]).status.success());
+    assert!(!placeholder.exists());
+
+    let next = create(
+        project.path(),
+        "specification",
+        "More functionality",
+        SPECIFICATION_BODY,
+    );
+
+    assert!(String::from_utf8_lossy(&next.stdout).contains("RFC-0002"));
+}
+
 fn initialized_project() -> TempDir {
     let project = tempdir().unwrap();
     let initialized = run(project.path(), &["init"]);

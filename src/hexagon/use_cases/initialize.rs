@@ -1,11 +1,15 @@
-use chrono::NaiveDate;
-
 use crate::hexagon::{
-    domain::document::{Document, Kind, NewDocument, Status, slugify, validate_document},
-    domain::error::{MakespecError, Result},
+    domain::{
+        document::Kind,
+        document::SeedIdentity,
+        document::Status,
+        document::{Document, NewDocument},
+        error::{MakespecError, Result},
+        validation::validate_document,
+    },
     ports::{
         driven::{
-            project_store::{ProjectFile, ProjectStorePort, SeedIdentity},
+            project_store::{ProjectFile, ProjectStorePort},
             skill_files::SkillFilesPort,
         },
         driver::initialize::InitializePort,
@@ -30,29 +34,11 @@ impl<'a> Initialize<'a> {
 
 impl InitializePort for Initialize<'_> {
     fn initialize(&self, date: &str) -> Result<()> {
-        NaiveDate::parse_from_str(date, "%Y-%m-%d")
-            .map_err(|_| MakespecError::Invalid(format!("invalid initialization date `{date}`")))?;
-
-        let decision = seed_document(
-            Kind::Decision,
-            SEED_DECISION_TITLE,
-            date,
-            decision_seed_body(),
-        )?;
-        let errors = validate_document(&decision);
-
-        if !errors.is_empty() {
-            return Err(MakespecError::Invalid(format!(
-                "built-in seed {} is invalid: {}",
-                decision.metadata.id,
-                errors.join("; ")
-            )));
-        }
-
+        let decision = seed_decision(date)?;
         let mut files = vec![ProjectFile {
-            relative_path: decision.path.clone(),
-            content: decision.raw.clone(),
-            seed: Some(seed_identity(&decision)),
+            relative_path: decision.path().to_string(),
+            content: decision.raw().to_string(),
+            seed: Some(SeedIdentity::of(&decision)),
         }];
 
         for (relative_path, content) in self.skill_files.get_files() {
@@ -65,12 +51,10 @@ impl InitializePort for Initialize<'_> {
 
         let existing = self.store.existing_documents()?;
 
-        if !existing.iter().any(|document| {
-            document
-                .metadata
-                .id
-                .starts_with(Kind::Specification.id_prefix())
-        }) {
+        if !existing
+            .iter()
+            .any(|document| document.metadata().id().kind() == Kind::Specification)
+        {
             files.push(ProjectFile {
                 relative_path: "docs/specifications/.gitkeep".into(),
                 content: String::new(),
@@ -80,59 +64,35 @@ impl InitializePort for Initialize<'_> {
 
         if let Some(document) = existing
             .iter()
-            .find(|document| document.metadata.id == decision.metadata.id)
+            .find(|document| document.metadata().id() == decision.metadata().id())
         {
-            seed_identity(&decision).validate(document, &decision.path)?;
-            files.retain(|file| file.relative_path != document.path);
+            SeedIdentity::of(&decision).validate(document, decision.path())?;
+            files.retain(|file| file.relative_path != document.path());
         }
 
         self.store.initialize(&files)
     }
 }
 
-impl SeedIdentity {
-    pub(crate) fn validate(&self, document: &Document, expected_path: &str) -> Result<()> {
-        if document.path != expected_path
-            || document.metadata.id != self.id
-            || document.metadata.title != self.title
-            || document.metadata.status != Status::Accepted
-        {
-            return Err(MakespecError::Invalid(format!(
-                "initialization conflict: existing {} does not match the accepted seed record",
-                document.path
-            )));
-        }
+fn seed_decision(date: &str) -> Result<Document> {
+    let decision = NewDocument::new(
+        Kind::Decision,
+        SEED_DECISION_TITLE.to_string(),
+        decision_seed_body().to_string(),
+        date,
+    )?
+    .build(1, Status::Accepted)?;
+    let errors = validate_document(&decision);
 
-        let errors = validate_document(document);
-
-        if !errors.is_empty() {
-            return Err(MakespecError::Invalid(format!(
-                "existing seed {} is invalid: {}",
-                self.id,
-                errors.join("; ")
-            )));
-        }
-
-        Ok(())
+    if !errors.is_empty() {
+        return Err(MakespecError::Invalid(format!(
+            "built-in seed {} is invalid: {}",
+            decision.metadata().id(),
+            errors.join("; ")
+        )));
     }
-}
 
-fn seed_identity(document: &Document) -> SeedIdentity {
-    SeedIdentity {
-        id: document.metadata.id.clone(),
-        title: document.metadata.title.clone(),
-    }
-}
-
-fn seed_document(kind: Kind, title: &str, date: &str, body: &str) -> Result<Document> {
-    NewDocument {
-        kind,
-        title: title.to_string(),
-        slug: slugify(title)?,
-        date: date.to_string(),
-        body: body.to_string(),
-    }
-    .build(1, Status::Accepted)
+    Ok(decision)
 }
 
 fn decision_seed_body() -> &'static str {
@@ -157,4 +117,40 @@ Follow the installed skill, templates, and command reference for authoring and r
 - [Contribution workflow](../../.agents/skills/makespec/SKILL.md#workflow) defines authoring, planning, and approval boundaries.
 - [Decision template](../../.agents/skills/makespec/references/decision-template.md) and [specification template](../../.agents/skills/makespec/references/specification-template.md) define record structure.
 - [Command reference](../../.agents/skills/makespec/references/cli.md) defines syntax and lifecycle transitions."#
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hexagon::use_cases::tests::{SkillFilesDouble, StoreDouble};
+
+    #[test]
+    fn initialization_publishes_the_seed_the_skill_and_the_placeholder() {
+        let store = StoreDouble::new(Vec::new());
+
+        Initialize::new(&store, &SkillFilesDouble)
+            .initialize("2026-11-09")
+            .unwrap();
+
+        assert_eq!(
+            store.published(),
+            [
+                "docs/decisions/0001-use-makespec-to-manage-decisions-and-specifications.md",
+                ".agents/skills/makespec/SKILL.md",
+                "docs/specifications/.gitkeep",
+            ]
+        );
+    }
+
+    #[test]
+    fn initialization_rejects_an_unrelated_record_using_the_seed_id() {
+        let store = StoreDouble::new(vec![crate::hexagon::use_cases::tests::decision(
+            1, "accepted",
+        )]);
+
+        let result = Initialize::new(&store, &SkillFilesDouble).initialize("2026-11-09");
+
+        assert!(result.unwrap_err().to_string().contains("conflict"));
+        assert!(store.published().is_empty());
+    }
 }

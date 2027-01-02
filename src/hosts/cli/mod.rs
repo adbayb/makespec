@@ -1,8 +1,10 @@
 use std::{
     env,
     io::{self, IsTerminal, Read},
+    process::ExitCode,
 };
 
+use chrono::Local;
 use clap::{CommandFactory, Parser, Subcommand};
 
 use crate::{
@@ -11,8 +13,12 @@ use crate::{
         filesystem::filesystem_project_store::FilesystemProjectStoreAdapter,
     },
     hexagon::{
-        domain::document::{DocumentSummary, Kind, MAX_DOCUMENT_BYTES, Status, today},
-        domain::error::{MakespecError, Result},
+        domain::{
+            document::Kind,
+            document::{DocumentSummary, MAX_DOCUMENT_BYTES},
+            document::{Status, StatusChange},
+            error::{MakespecError, Result},
+        },
         ports::driver::{
             change_document_status::ChangeDocumentStatusPort, check_documents::CheckDocumentsPort,
             create_document::CreateDocumentPort, initialize::InitializePort,
@@ -23,7 +29,6 @@ use crate::{
             create_document::CreateDocument, initialize::Initialize, list_documents::ListDocuments,
         },
     },
-    sanitize_terminal_text,
 };
 
 #[derive(Parser)]
@@ -58,17 +63,31 @@ enum CommandLine {
     Check,
 }
 
-pub fn run() -> Result<()> {
+pub fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("makespec: {}", sanitize_terminal_text(&error.to_string()));
+
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
 
     let Some(command) = cli.command else {
-        Cli::command().print_help()?;
+        Cli::command()
+            .print_help()
+            .map_err(|error| MakespecError::io("standard output", error))?;
         println!();
 
         return Ok(());
     };
 
-    let path = env::current_dir()?;
+    let path =
+        env::current_dir().map_err(|error| MakespecError::io("the current directory", error))?;
     let store = FilesystemProjectStoreAdapter::new(&path)?;
     let skill_files = EmbeddedSkillFilesAdapter::new();
     let initialize = Initialize::new(&store, &skill_files);
@@ -81,16 +100,19 @@ pub fn run() -> Result<()> {
         CommandLine::Init => {
             initialize.initialize(&today())?;
 
+            let root = std::fs::canonicalize(&path)
+                .map_err(|error| MakespecError::io(path.display(), error))?;
+
             println!(
                 "Initialized Makespec in {}",
-                sanitize_terminal_text(&std::fs::canonicalize(path)?.display().to_string())
+                sanitize_terminal_text(&root.display().to_string())
             );
         }
         CommandLine::New { kind, title } => {
             let body = read_stdin_bounded()?;
             let document = create_document.create(kind, title, body, &today())?;
 
-            println!("Created {} ({})", document.metadata.id, document.path);
+            println!("Created {} ({})", document.metadata().id(), document.path());
         }
         CommandLine::List => {
             print_document_list(&list_documents.list()?);
@@ -100,10 +122,14 @@ pub fn run() -> Result<()> {
             status,
             replacement_id,
         } => {
-            let document =
-                change_document_status.change_status(&id, status, replacement_id.as_deref())?;
+            let change = StatusChange::new(status, replacement_id.as_deref())?;
+            let document = change_document_status.change_status(&id, change)?;
 
-            println!("{} is {}", document.metadata.id, document.metadata.status);
+            println!(
+                "{} is {}",
+                document.metadata().id(),
+                document.metadata().status()
+            );
         }
         CommandLine::Check => {
             let errors = check_documents.check()?;
@@ -135,10 +161,13 @@ fn print_document_list(documents: &[DocumentSummary]) {
 
     let mut has_printed_group = false;
 
-    for (heading, prefix) in [("Decisions", "ADR-"), ("Specifications", "RFC-")] {
+    for (heading, kind) in [
+        ("Decisions", Kind::Decision),
+        ("Specifications", Kind::Specification),
+    ] {
         let group: Vec<_> = documents
             .iter()
-            .filter(|document| document.metadata.id.starts_with(prefix))
+            .filter(|document| document.metadata.id().kind() == kind)
             .collect();
 
         if group.is_empty() {
@@ -159,13 +188,13 @@ fn print_document_list(documents: &[DocumentSummary]) {
 
             println!(
                 "  {}  {}",
-                sanitize_terminal_text(&document.metadata.id),
-                sanitize_terminal_text(&document.metadata.title)
+                document.metadata.id(),
+                sanitize_terminal_text(document.metadata.title())
             );
             println!(
                 "    Status: {}  Date: {}",
-                document.metadata.status,
-                sanitize_terminal_text(&document.metadata.date)
+                document.metadata.status(),
+                sanitize_terminal_text(document.metadata.date())
             );
             println!("    Path: {}", sanitize_terminal_text(&document.path));
         }
@@ -182,7 +211,8 @@ fn read_stdin_bounded() -> Result<String> {
     let mut bytes = Vec::new();
     io::stdin()
         .take(MAX_DOCUMENT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+        .read_to_end(&mut bytes)
+        .map_err(|error| MakespecError::io("standard input", error))?;
 
     if bytes.len() as u64 > MAX_DOCUMENT_BYTES {
         return Err(MakespecError::Invalid(format!(
@@ -193,4 +223,20 @@ fn read_stdin_bounded() -> Result<String> {
 
     String::from_utf8(bytes)
         .map_err(|_| MakespecError::Invalid("stdin body must be valid UTF-8".into()))
+}
+
+fn today() -> String {
+    Local::now().date_naive().to_string()
+}
+
+fn sanitize_terminal_text(text: &str) -> String {
+    text.chars()
+        .map(|character| {
+            if character.is_control() && character != '\n' {
+                '\u{fffd}'
+            } else {
+                character
+            }
+        })
+        .collect()
 }

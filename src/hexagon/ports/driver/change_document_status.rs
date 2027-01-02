@@ -1,13 +1,7 @@
-use crate::hexagon::{
-    domain::document::{Document, Status},
-    domain::error::Result,
-};
+use crate::hexagon::domain::{document::Document, document::StatusChange, error::Result};
 
 pub(crate) trait ChangeDocumentStatusPort {
-    fn change_status(
-        &self,
-        id: &str,
-        status: Status,
-        superseded_by: Option<&str>,
-    ) -> Result<Document>;
+    /// Applies the change atomically and returns the resulting document. Requesting the current
+    /// state changes nothing.
+    fn change_status(&self, id: &str, change: StatusChange) -> Result<Document>;
 }
